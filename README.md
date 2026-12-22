@@ -23,7 +23,8 @@ DTYPE=q4 tools/flash_model.sh model.bin tok.bin
 ```
 
 La versión int8, [`victalejocj/esp32-llm-es`](https://huggingface.co/victalejocj/esp32-llm-es), es algo mejor
-(pérdida 1,406 frente a 1,447) y más lenta: 9,0 tokens/s con `tools/flash_model.sh` (q8 por defecto).
+(pérdida 1,406 frente a 1,447) y más lenta: unos 9 tokens/s (medido antes de las optimizaciones de int4 y `expf`), con
+`tools/flash_model.sh` (q8 por defecto).
 
 ## Estructura
 
