@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Merge the code model's sources into one corpus: Spanish request, given signature, body.
 
-Two steps, with tools/pycheck in between to keep what MicroPython runs:
+Two steps, with tools/pycheck and the translation in between, so that only
+what MicroPython runs gets translated:
 
-  build_corpus.py programs gen.jsonl mbpp_es.jsonl oci_es.jsonl ... > progs.jsonl
-  tools/pycheck/pycheck.py < progs.jsonl > checked.jsonl     (then --board)
-  build_corpus.py build checked.jsonl -o corpus/
+  build_corpus.py programs gen.jsonl mbpp.jsonl oci.jsonl ... > progs.jsonl
+  tools/pycheck/pycheck.py < progs.jsonl > checked.jsonl
+  translate.py checked.jsonl -o translated.jsonl     (on a GPU; skips what failed)
+  build_corpus.py build translated.jsonl -o corpus/
 
-`programs` keeps rows with a Spanish statement (prompt_es) whose solution
-pyclean.normalize() accepts, rewrites the code in its one style and adds the
-program to check: setup, code and tests. MBPP's test problems are kept even
+`programs` keeps rows whose solution pyclean.normalize() accepts, rewrites
+the code in its one style and adds the program to check: setup, code and
+tests. MBPP's test problems are kept even
 when their reference solution is not one plain function (helpers, imports):
 the model gets only the statement, the signature and the tests, so all they
 need is a reference that MicroPython runs. `build` keeps the rows that
-passed, drops repeated (statement, signature) pairs and any training row that
+passed and have a Spanish statement (prompt_es; the generator writes its
+own), drops repeated (statement, signature) pairs and any training row that
 shares a 10-word run or an assert with an MBPP test problem, and writes
 train/validation/test JSONL with prompt (Spanish), signature (the def line
 the user is given), body (what the model writes; empty for an MBPP test
@@ -48,9 +51,6 @@ def programs(paths):
     seen = Counter()
     for row in read_jsonl(paths):
         seen["read"] += 1
-        if not row.get("prompt_es"):
-            seen["no Spanish statement"] += 1
-            continue
         got = normalize(row["code"], row["tests"])
         if row["source"] == "mbpp" and row["split"] == "test" and (got is None or len(got[1]) < len(row["tests"])):
             row["signature"] = called_signature(row["code"], row["tests"])
@@ -100,7 +100,7 @@ def split_of(row):
 
 
 def build(paths, out_dir):
-    rows = [r for r in read_jsonl(paths) if r["check"]["result"] == "pass"]
+    rows = [r for r in read_jsonl(paths) if r["check"]["result"] == "pass" and r.get("prompt_es")]
     rows.sort(key=lambda r: split_of(r) != "test")  # a statement seen twice stays in the test set
     test_grams, test_asserts = set(), set()
     for r in rows:

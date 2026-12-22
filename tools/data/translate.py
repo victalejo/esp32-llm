@@ -13,7 +13,8 @@ literals are swapped for placeholders first and put back after, so names and
 the strings the tests expect stay as they are; a statement whose placeholders
 do not all come back gets no prompt_es. Statements are cut into sentences,
 which is what the model was trained on, and each distinct sentence is
-translated once. It needs a GPU to be quick: run it on Colab.
+translated once. Rows that tools/pycheck failed are copied untranslated.
+It needs a GPU to be quick: run it on Colab.
 
   translate.py mbpp.jsonl -o mbpp_es.jsonl
 """
@@ -114,16 +115,24 @@ def main():
 
     plans, index = [], {}
     for row in rows:
+        if row.get("check", {}).get("result", "pass") != "pass" or not row.get("prompt_en"):
+            plans.append(None)
+            continue
         text, spans = protect(row["prompt_en"])
         parts = [(index.setdefault(s, len(index)) if is_text else None, s) for is_text, s in pieces(text)]
         plans.append((parts, spans))
     sentences = list(index)
-    print(f"{len(rows)} statements, {len(sentences)} distinct sentences", file=sys.stderr, flush=True)
+    todo = sum(p is not None for p in plans)
+    print(f"{todo} statements to translate, {len(sentences)} distinct sentences", file=sys.stderr, flush=True)
     translated = translate_all(sentences, args.batch, args.beams)
 
     lost = 0
     with open(args.output, "w", encoding="utf-8") as f:
-        for row, (parts, spans) in zip(rows, plans):
+        for row, plan in zip(rows, plans):
+            if plan is None:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                continue
+            parts, spans = plan
             text = "".join(translated[i] if i is not None else s for i, s in parts)
             es = restore(text, spans)
             if es is None:
