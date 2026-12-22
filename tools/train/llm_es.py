@@ -78,6 +78,23 @@ def apply_rope(x, cos, sin):
     return out.type_as(x)
 
 
+def fake_int4(w, group):
+    """w rounded like the q4 format of tools/pack_model.py: symmetric int4 in [-7, 7], one fp16 scale per
+    group of `group` weights along a row. Gradients pass straight through to the fp32 weights."""
+    rows, cols = w.shape
+    wg = w.float().reshape(rows, cols // group, group)
+    scale = (wg.abs().amax(-1, keepdim=True) / 7).half().float().clamp(min=1e-8)
+    q = ((wg / scale).round().clamp(-7, 7) * scale).reshape(rows, cols).to(w.dtype)
+    return w + (q - w).detach()
+
+
+class Linear(nn.Linear):
+    group = 0  # > 0: quantization-aware training with fake_int4
+
+    def forward(self, x):
+        return F.linear(x, fake_int4(self.weight, self.group) if self.group else self.weight)
+
+
 class Block(nn.Module):
     def __init__(self, c):
         super().__init__()
@@ -85,14 +102,14 @@ class Block(nn.Module):
         self.head_dim = c["dim"] // c["n_heads"]
         dim, kv_dim = c["dim"], c["n_kv_heads"] * self.head_dim
         self.attention_norm = RMSNorm(dim)
-        self.wq = nn.Linear(dim, dim, bias=False)
-        self.wk = nn.Linear(dim, kv_dim, bias=False)
-        self.wv = nn.Linear(dim, kv_dim, bias=False)
-        self.wo = nn.Linear(dim, dim, bias=False)
+        self.wq = Linear(dim, dim, bias=False)
+        self.wk = Linear(dim, kv_dim, bias=False)
+        self.wv = Linear(dim, kv_dim, bias=False)
+        self.wo = Linear(dim, dim, bias=False)
         self.ffn_norm = RMSNorm(dim)
-        self.w1 = nn.Linear(dim, c["hidden_dim"], bias=False)
-        self.w2 = nn.Linear(c["hidden_dim"], dim, bias=False)
-        self.w3 = nn.Linear(dim, c["hidden_dim"], bias=False)
+        self.w1 = Linear(dim, c["hidden_dim"], bias=False)
+        self.w2 = Linear(c["hidden_dim"], dim, bias=False)
+        self.w3 = Linear(dim, c["hidden_dim"], bias=False)
 
     def forward(self, x, cos, sin):
         b, t, _ = x.shape
@@ -117,7 +134,7 @@ class Transformer(nn.Module):
         self.tok_embeddings = nn.Embedding(vocab_size, c["dim"])
         self.layers = nn.ModuleList(Block(c) for _ in range(c["n_layers"]))
         self.norm = RMSNorm(c["dim"])
-        self.output = nn.Linear(c["dim"], vocab_size, bias=False)
+        self.output = Linear(c["dim"], vocab_size, bias=False)
         self.output.weight = self.tok_embeddings.weight  # tied, as in llama2.c
         cos, sin = precompute_freqs(c["dim"] // c["n_heads"], max_seq_len)
         self.register_buffer("freqs_cos", cos, persistent=False)
@@ -132,9 +149,17 @@ class Transformer(nn.Module):
         if isinstance(m, (nn.Linear, nn.Embedding)):
             nn.init.normal_(m.weight, mean=0.0, std=0.02)
 
+    def set_qat(self, group):
+        """Train against int4 weights (see fake_int4); 0 turns it off."""
+        self.qat_group = group
+        for m in self.modules():
+            if isinstance(m, Linear):
+                m.group = group
+
     def forward(self, tokens, targets=None):
         t = tokens.shape[1]
-        x = self.tok_embeddings(tokens)
+        emb = self.tok_embeddings.weight
+        x = F.embedding(tokens, fake_int4(emb, self.qat_group) if getattr(self, "qat_group", 0) else emb)
         cos, sin = self.freqs_cos[:t], self.freqs_sin[:t]
         for layer in self.layers:
             x = layer(x, cos, sin)
@@ -513,6 +538,10 @@ def cmd_train(args):
     log("device:", torch.cuda.get_device_name() if device == "cuda" else f"cpu x{os.cpu_count()}")
     if args.hub_repo:
         hub_restore(args.hub_repo, args.data, args.out)
+    if args.init_from and not os.path.exists(os.path.join(args.data, "tok.model")):
+        os.makedirs(args.data, exist_ok=True)  # the model only fits the tokenizer it was trained with
+        for name in ("tok.model", "tok.vocab"):
+            shutil.copy(hf_hub_download(args.init_from, name), os.path.join(args.data, name))
     sp = prepare_data(args.data, args.tok_stories)
     train = np.memmap(os.path.join(args.data, "train.bin"), dtype=np.uint16, mode="r")
     val = np.memmap(os.path.join(args.data, "val.bin"), dtype=np.uint16, mode="r")
@@ -530,6 +559,13 @@ def cmd_train(args):
     dtype = autocast_dtype()
     scaler = torch.amp.GradScaler(enabled=dtype == torch.float16)
     step, best_val = 0, float("inf")
+    if args.init_from and not os.path.exists(ckpt_path):  # start of a fine-tune; a resumed one has its checkpoint
+        model.load_state_dict(torch.load(hf_hub_download(args.init_from, "ckpt.pt"), map_location=device,
+                                         weights_only=False)["model"])
+        log("initialized from", args.init_from)
+    if args.qat_group:
+        model.set_qat(args.qat_group)
+        log(f"quantization-aware training: int4, groups of {args.qat_group}")
     if os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
@@ -609,6 +645,8 @@ def main():
     t.add_argument("--warmup", type=int, default=1000)
     t.add_argument("--eval-every", type=int, default=1000)
     t.add_argument("--tok-stories", type=int, default=200_000)
+    t.add_argument("--init-from", help="model repo whose ckpt.pt and tokenizer start a fine-tune")
+    t.add_argument("--qat-group", type=int, default=0, help="train against int4 weights, one scale per group")
     t.add_argument("--hub-repo", help="model repo to back up the checkpoint to and resume from (for ephemeral machines)")
     args = ap.parse_args()
     if args.cmd == "bench":
