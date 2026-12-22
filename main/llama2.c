@@ -718,63 +718,44 @@ float *forward(Transformer *transformer, int token, int pos)
 // ----------------------------------------------------------------------------
 // BPE tokenizer
 
-static int compare_tokens(const void *a, const void *b)
-{
-    return strcmp(((const TokenIndex *)a)->str, ((const TokenIndex *)b)->str);
-}
-
 int build_tokenizer(Tokenizer *t, const void *data, int vocab_size)
 {
     const uint8_t *p = data;
-    memset(t, 0, sizeof(*t));
-    t->vocab_size = vocab_size;
-    t->vocab = calloc(vocab_size, sizeof(char *));
-    t->vocab_scores = malloc(vocab_size * sizeof(float));
-    if (!t->vocab || !t->vocab_scores) {
-        free_tokenizer(t);
+    if ((uintptr_t)p % 4 != 0) {
         return -1;
     }
+    memset(t, 0, sizeof(*t));
+    t->vocab_size = vocab_size;
     for (int i = 0; i < 256; i++) {
         t->byte_pieces[i * 2] = (unsigned char)i;
         t->byte_pieces[i * 2 + 1] = '\0';
     }
-    // the source may be unaligned flash memory, so copy every field
+    // layout written by tools/pack_model.py
     memcpy(&t->max_token_length, p, sizeof(int));
     p += sizeof(int);
-    for (int i = 0; i < vocab_size; i++) {
-        int len;
-        memcpy(t->vocab_scores + i, p, sizeof(float));
-        p += sizeof(float);
-        memcpy(&len, p, sizeof(int));
-        p += sizeof(int);
-        t->vocab[i] = malloc(len + 1);
-        if (!t->vocab[i]) {
-            free_tokenizer(t);
-            return -1;
-        }
-        memcpy(t->vocab[i], p, len);
-        t->vocab[i][len] = '\0';
-        p += len;
-    }
+    t->vocab_scores = (const float *)p;
+    p += vocab_size * sizeof(float);
+    t->offsets = (const uint32_t *)p;
+    p += vocab_size * sizeof(uint32_t);
+    t->sorted_ids = (const uint16_t *)p;
+    p += vocab_size * sizeof(uint16_t);
+    t->strings = (const char *)p;
     return 0;
 }
 
 void free_tokenizer(Tokenizer *t)
 {
-    if (t->vocab) {
-        for (int i = 0; i < t->vocab_size; i++) {
-            free(t->vocab[i]);
-        }
-    }
-    free(t->vocab);
-    free(t->vocab_scores);
-    free(t->sorted_vocab);
-    memset(t, 0, sizeof(*t));
+    memset(t, 0, sizeof(*t)); // nothing allocated: it all points into the image
+}
+
+static const char *piece_of(const Tokenizer *t, int id)
+{
+    return t->strings + t->offsets[id];
 }
 
 const char *decode(Tokenizer *t, int prev_token, int token)
 {
-    const char *piece = t->vocab[token];
+    const char *piece = piece_of(t, token);
     // following BOS, sentencepiece strips the leading whitespace
     if (prev_token == 1 && piece[0] == ' ') {
         piece++;
@@ -787,11 +768,24 @@ const char *decode(Tokenizer *t, int prev_token, int token)
     return piece;
 }
 
-static int str_lookup(const char *str, const TokenIndex *sorted_vocab, int vocab_size)
+// binary search over the ids sorted by piece; pieces are unique
+static int str_lookup(const char *str, const Tokenizer *t)
 {
-    TokenIndex tok = {.str = str};
-    const TokenIndex *res = bsearch(&tok, sorted_vocab, vocab_size, sizeof(TokenIndex), compare_tokens);
-    return res != NULL ? res->id : -1;
+    int lo = 0, hi = t->vocab_size - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        int id = t->sorted_ids[mid];
+        int c = strcmp(str, piece_of(t, id));
+        if (c == 0) {
+            return id;
+        }
+        if (c < 0) {
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return -1;
 }
 
 int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, int *n_tokens)
@@ -799,18 +793,6 @@ int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, 
     if (text == NULL) {
         return -1;
     }
-    if (t->sorted_vocab == NULL) {
-        t->sorted_vocab = malloc(t->vocab_size * sizeof(TokenIndex));
-        if (!t->sorted_vocab) {
-            return -1;
-        }
-        for (int i = 0; i < t->vocab_size; i++) {
-            t->sorted_vocab[i].str = t->vocab[i];
-            t->sorted_vocab[i].id = i;
-        }
-        qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
-    }
-
     // *2 for concat, +1 for null terminator, +2 for UTF-8 when max_token_length is 1
     char *str_buffer = malloc(t->max_token_length * 2 + 1 + 2);
     if (!str_buffer) {
@@ -824,7 +806,7 @@ int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, 
     }
     // add_dummy_prefix is true by default
     if (text[0] != '\0') {
-        tokens[(*n_tokens)++] = str_lookup(" ", t->sorted_vocab, t->vocab_size);
+        tokens[(*n_tokens)++] = str_lookup(" ", t);
     }
 
     for (const char *c = text; *c != '\0'; c++) {
@@ -837,7 +819,7 @@ int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, 
         if ((*(c + 1) & 0xC0) == 0x80 && str_len < 4) {
             continue;
         }
-        int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+        int id = str_lookup(str_buffer, t);
         if (id != -1) {
             tokens[(*n_tokens)++] = id;
         } else {
@@ -855,8 +837,8 @@ int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, 
         int best_id = -1;
         int best_idx = -1;
         for (int i = 0; i < (*n_tokens - 1); i++) {
-            sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
-            int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+            sprintf(str_buffer, "%s%s", piece_of(t, tokens[i]), piece_of(t, tokens[i + 1]));
+            int id = str_lookup(str_buffer, t);
             if (id != -1 && t->vocab_scores[id] > best_score) {
                 best_score = t->vocab_scores[id];
                 best_id = id;

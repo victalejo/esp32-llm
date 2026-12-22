@@ -6,6 +6,11 @@ fp32 scale per matrix row; norms stay fp32. With --dtype q4 they become int4
 in [-7, 7] with one fp16 scale per group of 32 weights (for models trained
 with tools/train/llm_es.py --qat-group 32). The layout must match
 main/model_image.h and map_q8_weights() / map_q4_weights() in main/llama2.c.
+
+The tokenizer is rewritten so the firmware uses it in place from flash, with no
+copy in RAM (see build_tokenizer() in main/llama2.c): max_token_length, the
+scores, one offset per piece, the piece ids sorted by their bytes (for binary
+search in encode()), then the NUL-terminated pieces.
 """
 import argparse
 import struct
@@ -13,7 +18,7 @@ import sys
 from array import array
 
 MAGIC = 0x314D4C4C  # "LLM1"
-VERSION = 1
+VERSION = 2  # 2: tokenizer in the layout above
 HEADER_SIZE = 64
 FORMAT_F32 = 0
 FORMAT_Q8 = 1
@@ -151,6 +156,31 @@ def build_q8_checkpoint(cfg, shared, tensors):
     return bytes(out)
 
 
+def build_tokenizer(data):
+    max_token_length, = struct.unpack_from("<i", data, 0)
+    pos = 4
+    scores, pieces = [], []
+    while pos < len(data):
+        score, n = struct.unpack_from("<fi", data, pos)
+        pos += 8
+        scores.append(score)
+        pieces.append(data[pos:pos + n])
+        pos += n
+    if len(set(pieces)) != len(pieces) or any(b"\0" in p for p in pieces):
+        sys.exit("tokenizer pieces must be unique and contain no NUL byte")
+    # bytes compare like strcmp() (unsigned), so the firmware's search agrees
+    sorted_ids = sorted(range(len(pieces)), key=lambda i: pieces[i])
+    offsets, strings = [], bytearray()
+    for p in pieces:
+        offsets.append(len(strings))
+        strings += p + b"\0"
+    out = struct.pack("<i", max_token_length)
+    out += struct.pack(f"<{len(scores)}f", *scores)
+    out += struct.pack(f"<{len(offsets)}I", *offsets)
+    out += struct.pack(f"<{len(sorted_ids)}H", *sorted_ids)
+    return out + bytes(strings), len(pieces)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("checkpoint", help="llama2.c model .bin (fp32)")
@@ -169,6 +199,9 @@ def main():
 
     cfg, shared, tensors = read_f32_checkpoint(checkpoint)
     print(", ".join(f"{k}={cfg[k]}" for k in CONFIG_NAMES))
+    tokenizer, n_pieces = build_tokenizer(tokenizer)
+    if n_pieces != cfg["vocab_size"]:
+        sys.exit(f"tokenizer has {n_pieces} pieces, model vocab_size is {cfg['vocab_size']}")
     if args.dtype == "q8":
         checkpoint = build_q8_checkpoint(cfg, shared, tensors)
         fmt = FORMAT_Q8

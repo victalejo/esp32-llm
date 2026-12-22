@@ -73,15 +73,13 @@ typedef struct {
     RunState state;
 } Transformer;
 
+// Used in place from the model image (flash), so it takes no RAM: see
+// build_tokenizer() and tools/pack_model.py for the layout.
 typedef struct {
-    const char *str;
-    int id;
-} TokenIndex;
-
-typedef struct {
-    char **vocab;
-    float *vocab_scores;
-    TokenIndex *sorted_vocab;
+    const char *strings;        // NUL-terminated pieces
+    const uint32_t *offsets;    // piece i is strings + offsets[i]
+    const float *vocab_scores;
+    const uint16_t *sorted_ids; // piece ids in strcmp() order of their pieces
     int vocab_size;
     unsigned int max_token_length;
     unsigned char byte_pieces[512];
@@ -96,6 +94,7 @@ void free_transformer(Transformer *t);
 float *forward(Transformer *t, int token, int pos);
 
 // data points to a llama2.c tokenizer .bin image. Returns 0 on success.
+// data must be 4-byte aligned. Returns 0 on success.
 int build_tokenizer(Tokenizer *t, const void *data, int vocab_size);
 void free_tokenizer(Tokenizer *t);
 const char *decode(Tokenizer *t, int prev_token, int token);

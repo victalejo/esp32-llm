@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define MODEL_IMAGE_MAGIC 0x314D4C4C // "LLM1" little endian
-#define MODEL_IMAGE_VERSION 1
+#define MODEL_IMAGE_VERSION 2 // 2: tokenizer laid out for build_tokenizer()
 
 typedef struct {
     uint32_t magic;
@@ -13,7 +13,7 @@ typedef struct {
     uint32_t total_size;       // header + payloads, in bytes
     uint32_t checkpoint_offset; // llama2.c checkpoint (.bin)
     uint32_t checkpoint_size;
-    uint32_t tokenizer_offset;  // llama2.c tokenizer (.bin)
+    uint32_t tokenizer_offset;  // tokenizer, see build_tokenizer() in llama2.c
     uint32_t tokenizer_size;
     uint32_t checkpoint_format; // CheckpointFormat in llama2.h; 0 = llama2.c fp32
     uint32_t reserved[8];

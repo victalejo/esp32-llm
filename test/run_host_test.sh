@@ -6,8 +6,8 @@
 #  - q8 weights + int8 KV cache (the firmware's setup) reproduce
 #    test/expected_q8_stories260K.txt, which is also what the board prints
 # and, given the Spanish model (model.bin and tok.bin of
-# huggingface.co/victalejocj/esp32-llm-es; stories260K's sizes don't fit int4 rows):
-#  - q4 weights + int8 KV cache reproduce test/expected_q4_esp32-llm-es.txt
+# huggingface.co/victalejocj/esp32-llm-es-int4; stories260K's sizes don't fit int4 rows):
+#  - q4 weights + int8 KV cache reproduce test/expected_q4_esp32-llm-es-int4.txt
 # Usage: test/run_host_test.sh <stories260K.bin> <tok512.bin> <llama2c_reference.txt> [<es_model.bin> <es_tok.bin>]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,7 +37,7 @@ check() { # checkpoint tokenizer dtype kv_int8 expected_file prompt [binary]
 check "$1" "$2" f32 0 "$3" "Once upon a time" "$work/host_generate_exact"
 check "$1" "$2" q8 1 "$root/test/expected_q8_stories260K.txt" "Once upon a time"
 if [ $# -ge 5 ]; then
-    check "$4" "$5" q4 1 "$root/test/expected_q4_esp32-llm-es.txt" "Había una vez"
+    check "$4" "$5" q4 1 "$root/test/expected_q4_esp32-llm-es-int4.txt" "Había una vez"
 else
     echo "SKIP q4 (pass the Spanish model.bin and tok.bin)"
 fi
