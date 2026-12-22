@@ -10,7 +10,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 /usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror -I"$root/main" \
-    "$root/test/host_generate.c" "$root/main/llama2.c" -lm -o "$work/host_generate"
+    "$root/test/host_generate.c" "$root/test/parallel_host.c" "$root/main/llama2.c" -lm -o "$work/host_generate"
 
 status=0
 check() { # dtype expected_file

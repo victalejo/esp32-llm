@@ -5,6 +5,7 @@
 // max_seq_len, and there is no file I/O or exit().
 
 #include "llama2.h"
+#include "parallel.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -196,27 +197,85 @@ static Matrix matrix_rows(Matrix m, size_t row, size_t cols)
     return m;
 }
 
-// W (d,n) @ x (n,) -> xout (d,)
-static void matmul(float *xout, const float *x, Matrix w, int n, int d)
+typedef struct {
+    float *xout;
+    const float *x;
+    Matrix w;
+    int n;
+} MatmulJob;
+
+static void matmul_rows(void *ctx, int start, int end)
 {
-    if (w.q) {
-        for (int i = 0; i < d; i++) {
-            const int8_t *row = w.q + (size_t)i * n;
+    const MatmulJob *job = ctx;
+    const float *x = job->x;
+    int n = job->n;
+    if (job->w.q) {
+        for (int i = start; i < end; i++) {
+            const int8_t *row = job->w.q + (size_t)i * n;
             float val = 0.0f;
             for (int j = 0; j < n; j++) {
                 val += row[j] * x[j];
             }
-            xout[i] = val * w.s[i];
+            job->xout[i] = val * job->w.s[i];
         }
         return;
     }
-    for (int i = 0; i < d; i++) {
-        const float *row = w.f + (size_t)i * n;
+    for (int i = start; i < end; i++) {
+        const float *row = job->w.f + (size_t)i * n;
         float val = 0.0f;
         for (int j = 0; j < n; j++) {
             val += row[j] * x[j];
         }
-        xout[i] = val;
+        job->xout[i] = val;
+    }
+}
+
+// W (d,n) @ x (n,) -> xout (d,), rows split across cores
+static void matmul(float *xout, const float *x, Matrix w, int n, int d)
+{
+    MatmulJob job = {.xout = xout, .x = x, .w = w, .n = n};
+    parallel_for(matmul_rows, &job, d);
+}
+
+typedef struct {
+    const Config *p;
+    RunState *s;
+    int loff;
+    int pos;
+} AttentionJob;
+
+static void attention_heads(void *ctx, int start, int end)
+{
+    const AttentionJob *job = ctx;
+    const Config *p = job->p;
+    RunState *s = job->s;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    int head_size = p->dim / p->n_heads;
+    int loff = job->loff;
+    int pos = job->pos;
+    for (int h = start; h < end; h++) {
+        const float *q = s->q + h * head_size;
+        float *att = s->att + h * p->seq_len;
+        for (int t = 0; t <= pos; t++) {
+            const float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+            float score = 0.0f;
+            for (int i = 0; i < head_size; i++) {
+                score += q[i] * k[i];
+            }
+            att[t] = score / sqrtf(head_size);
+        }
+        softmax(att, pos + 1);
+
+        float *xb = s->xb + h * head_size;
+        memset(xb, 0, head_size * sizeof(float));
+        for (int t = 0; t <= pos; t++) {
+            const float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+            float a = att[t];
+            for (int i = 0; i < head_size; i++) {
+                xb[i] += a * v[i];
+            }
+        }
     }
 }
 
@@ -228,7 +287,6 @@ float *forward(Transformer *transformer, int token, int pos)
     float *x = s->x;
     int dim = p->dim;
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    int kv_mul = p->n_heads / p->n_kv_heads;
     int hidden_dim = p->hidden_dim;
     int head_size = dim / p->n_heads;
 
@@ -269,29 +327,8 @@ float *forward(Transformer *transformer, int token, int pos)
             }
         }
 
-        for (int h = 0; h < p->n_heads; h++) {
-            const float *q = s->q + h * head_size;
-            float *att = s->att + h * p->seq_len;
-            for (int t = 0; t <= pos; t++) {
-                const float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                float score = 0.0f;
-                for (int i = 0; i < head_size; i++) {
-                    score += q[i] * k[i];
-                }
-                att[t] = score / sqrtf(head_size);
-            }
-            softmax(att, pos + 1);
-
-            float *xb = s->xb + h * head_size;
-            memset(xb, 0, head_size * sizeof(float));
-            for (int t = 0; t <= pos; t++) {
-                const float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                float a = att[t];
-                for (int i = 0; i < head_size; i++) {
-                    xb[i] += a * v[i];
-                }
-            }
-        }
+        AttentionJob att_job = {.p = p, .s = s, .loff = loff, .pos = pos};
+        parallel_for(attention_heads, &att_job, p->n_heads);
 
         matmul(s->xb2, s->xb, matrix_rows(w->wo, (size_t)l * dim, dim), dim, dim);
         for (int i = 0; i < dim; i++) {

@@ -10,6 +10,7 @@
 
 #include "llama2.h"
 #include "model_image.h"
+#include "parallel.h"
 
 static const char *TAG = "llm";
 
@@ -77,6 +78,9 @@ void app_main(void)
         return;
     }
 
+    if (parallel_init() != 0) {
+        ESP_LOGW(TAG, "no worker on the second core, running single-core");
+    }
     size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     static Transformer transformer;
     static Tokenizer tokenizer;
