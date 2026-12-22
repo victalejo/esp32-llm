@@ -45,6 +45,7 @@ typedef struct {
     float *x, *xb, *xb2, *hb, *hb2, *q, *k, *v, *att, *logits;
     float *key_cache;   // (layer, seq_len, kv_dim)
     float *value_cache; // (layer, seq_len, kv_dim)
+    float *rope;        // (head_size,) cos/sin pairs for the current position
 } RunState;
 
 typedef struct {

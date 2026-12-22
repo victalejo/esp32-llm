@@ -28,6 +28,7 @@ static void free_run_state(RunState *s)
     free(s->logits);
     free(s->key_cache);
     free(s->value_cache);
+    free(s->rope);
     memset(s, 0, sizeof(*s));
 }
 
@@ -45,8 +46,9 @@ static int malloc_run_state(RunState *s, const Config *p)
     s->value_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
     s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
+    s->rope = calloc(p->dim / p->n_heads, sizeof(float));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
-        || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
+        || !s->key_cache || !s->value_cache || !s->att || !s->logits || !s->rope) {
         free_run_state(s);
         return -1;
     }
@@ -299,6 +301,15 @@ float *forward(Transformer *transformer, int token, int pos)
         memcpy(x, emb.f, dim * sizeof(*x));
     }
 
+    // the RoPE rotation depends only on pos and the position within the head,
+    // so compute it once per token instead of once per layer and head
+    for (int head_dim = 0; head_dim < head_size; head_dim += 2) {
+        float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
+        float val = pos * freq;
+        s->rope[head_dim] = cosf(val);
+        s->rope[head_dim + 1] = sinf(val);
+    }
+
     for (int l = 0; l < p->n_layers; l++) {
         rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
 
@@ -313,10 +324,8 @@ float *forward(Transformer *transformer, int token, int pos)
         // RoPE: rotate q and k in each head
         for (int i = 0; i < dim; i += 2) {
             int head_dim = i % head_size;
-            float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
-            float val = pos * freq;
-            float fcr = cosf(val);
-            float fci = sinf(val);
+            float fcr = s->rope[head_dim];
+            float fci = s->rope[head_dim + 1];
             int rotn = i < kv_dim ? 2 : 1;
             for (int v = 0; v < rotn; v++) {
                 float *vec = v == 0 ? s->q : s->k;
