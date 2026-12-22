@@ -42,8 +42,21 @@ WIFI_SSID='mi-red' WIFI_PASSWORD='mi-clave' idf.py reconfigure build flash
 Sin `WIFI_SSID` el firmware no arranca el Wi-Fi y solo genera el cuento de ejemplo por serie. La página no
 tiene contraseña: cualquiera en tu red puede usarla, y la placa atiende un cuento a la vez.
 
+## Verificador de Python
+
+Primer paso hacia un modelo que escriba código: el firmware incluye MicroPython (v1.29.0, MIT) para
+ejecutar en la propia placa una función generada junto con sus `assert`. Cada ejecución arranca un
+intérprete nuevo y tiene límites: 100 000 pasos (saltos hacia atrás y retornos; el corte no se puede
+atrapar con `try`), 16 KB de heap, pila de C con chequeo (unos 25 niveles de recursión) y 500 ms de reloj.
+Si el código se queda dentro de una función de C, como `sum(range(10**9))`, la tarea del intérprete se
+borra y se crea otra. Al arrancar, la placa corre una prueba de casos buenos y hostiles y la imprime por serie.
+
+Cuesta 140 KB de flash y unos 27 KB de RAM, y una verificación típica tarda 2-6 ms.
+
 ## Estructura
 
 - `main/`: firmware (ESP-IDF).
+- `components/micropython/`: MicroPython embebido (generado por `tools/gen_micropython.sh`) y `pyrun`, que
+  ejecuta código bajo esos límites.
 - `partitions.csv`: app de 1 MB y una partición `model` de ~2.9 MB para los pesos.
 - `tools/`: scripts del lado del Mac (exportación, cuantización, verificación).
