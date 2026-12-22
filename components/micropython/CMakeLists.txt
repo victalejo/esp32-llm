@@ -6,6 +6,7 @@ idf_component_register(SRCS "pyrun.c" "pyrun_core.c" ${mp_srcs}
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "." "micropython_embed"
                        PRIV_REQUIRES esp_timer esp_hw_support)
-# Size over speed for the interpreter, which is not on the token path, and no
-# assert() inside MicroPython: a failed one would panic the whole board.
-target_compile_options(${COMPONENT_LIB} PRIVATE -Os -DNDEBUG -Wno-unused-variable)
+# Speed over size: -O2 costs 23 KB of flash and makes calls 1.3x and floats
+# 1.7x faster than -Os (with the options in mpconfigport.h). No assert()
+# inside MicroPython: a failed one would panic the whole board.
+target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -DNDEBUG -Wno-unused-variable)

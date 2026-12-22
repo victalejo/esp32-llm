@@ -15,6 +15,24 @@
 #define MICROPY_ENABLE_GC (1)
 // the heap is lent in pieces: the model's idle buffers (see pyrun_init())
 #define MICROPY_GC_SPLIT_HEAP (1)
+// Speed options, the same on the Mac so steps stay identical: together about
+// 2 KB of flash; loops 1.9x and dict lookups 1.6x faster on the board.
+#define MICROPY_OPT_COMPUTED_GOTO (1)
+#define MICROPY_OPT_LOAD_ATTR_FAST_PATH (1)
+#define MICROPY_OPT_MAP_LOOKUP_CACHE (1)
+#define MICROPY_OPT_MPZ_BITWISE (1)
+// The VM's hottest functions in IRAM, as in MicroPython's esp32 port (7.7 KB):
+// method calls 1.4x faster. That IRAM was spare: the KV cache blocks placed
+// there did not move.
+#ifdef ESP_PLATFORM
+#define PYRUN_IRAM(f) __attribute__((section(".iram1.pyrun." #f))) f
+#define MICROPY_WRAP_MP_BINARY_OP(f) PYRUN_IRAM(f)
+#define MICROPY_WRAP_MP_EXECUTE_BYTECODE(f) PYRUN_IRAM(f)
+#define MICROPY_WRAP_MP_LOAD_GLOBAL(f) PYRUN_IRAM(f)
+#define MICROPY_WRAP_MP_LOAD_NAME(f) PYRUN_IRAM(f)
+#define MICROPY_WRAP_MP_MAP_LOOKUP(f) PYRUN_IRAM(f)
+#define MICROPY_WRAP_MP_OBJ_GET_TYPE(f) PYRUN_IRAM(f)
+#endif
 
 #define MICROPY_LONGINT_IMPL (MICROPY_LONGINT_IMPL_MPZ)
 #define MICROPY_FLOAT_IMPL (MICROPY_FLOAT_IMPL_DOUBLE)

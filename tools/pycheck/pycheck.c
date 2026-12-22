@@ -15,8 +15,8 @@
 //  - C stack per level of recursion: 1.57-1.89 times the board's, depending
 //    on how the recursion goes (plain calls, methods, comprehensions,
 //    sorted(key=...)), so the board's 8192-byte limit times 1.89, plus margin;
-//  - speed: 25 (function calls) to 300 times (floats, done in software on the
-//    board) the board's, so its 500 ms divided by 25, as CPU time.
+//  - speed: 26 (function calls) to 240 times (floats, done in software on the
+//    board) the board's, so its 500 ms divided by 20, as CPU time.
 // Every program runs in a forked child: a crash or a timeout stays there.
 
 #include <signal.h>
@@ -41,7 +41,7 @@
 #define STACK_LIMIT 16500 // the board's PY_STACK_BYTES - 2048, times 1.89, plus margin
 #endif
 #ifndef CPU_LIMIT_MS
-#define CPU_LIMIT_MS 20 // PY_TIMEOUT_MS / 25
+#define CPU_LIMIT_MS 25 // PY_TIMEOUT_MS / 20
 #endif
 
 static uint8_t heap[HEAP_BYTES];

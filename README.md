@@ -59,7 +59,7 @@ intervalo. Una verificación típica tarda 2-6 ms. La página también
 acepta `POST /check` con un programa (hasta 4 KB) y responde una línea: resultado (`pass`, `fail`,
 `error`, `steps`, `timeout`, `nomem`), pasos, heap, microsegundos y mensaje.
 
-Para filtrar datos de entrenamiento, `tools/pycheck` compila el mismo intérprete en el Mac (unas 760
+Para filtrar datos de entrenamiento, `tools/pycheck` compila el mismo intérprete en el Mac (unas 1000
 verificaciones/s) con límites un poco más holgados que los de la placa, medidos con los mismos programas
 en ambos lados: lo que rechaza, la placa también lo rechazaría. La pasada final se hace en la placa
 (unas 45/s):
