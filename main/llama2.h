@@ -43,9 +43,16 @@ typedef struct {
 
 typedef struct {
     float *x, *xb, *xb2, *hb, *hb2, *q, *k, *v, *att, *logits;
-    float *key_cache;   // (layer, seq_len, kv_dim)
-    float *value_cache; // (layer, seq_len, kv_dim)
     float *rope;        // (head_size,) cos/sin pairs for the current position
+    int n_layers;
+    int kv_int8;        // which KV cache below is in use
+    // fp32 KV cache: (layer, seq_len, kv_dim)
+    float *key_cache;
+    float *value_cache;
+    // int8 KV cache, per layer: values (seq_len, kv_dim), scales (seq_len, n_kv_heads)
+    int8_t **key_q, **value_q;
+    float **key_s, **value_s;
+    float *kbuf, *vbuf; // (kv_dim,) current key/value before quantization
 } RunState;
 
 typedef struct {
@@ -69,8 +76,10 @@ typedef struct {
 } Tokenizer;
 
 // checkpoint points to a checkpoint in the given format, typically
-// memory-mapped from flash. Returns 0 on success.
-int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len);
+// memory-mapped from flash. kv_int8 stores the KV cache as int8 with one
+// scale per head (4x less RAM). Returns 0 on success.
+int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len,
+                      int kv_int8);
 void free_transformer(Transformer *t);
 float *forward(Transformer *t, int token, int pos);
 

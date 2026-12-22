@@ -29,26 +29,76 @@ static void free_run_state(RunState *s)
     free(s->key_cache);
     free(s->value_cache);
     free(s->rope);
+    free(s->kbuf);
+    free(s->vbuf);
+    for (int l = 0; l < s->n_layers; l++) {
+        if (s->key_q) {
+            free(s->key_q[l]);
+            free(s->key_s[l]);
+        }
+        if (s->value_q) {
+            free(s->value_q[l]);
+            free(s->value_s[l]);
+        }
+    }
+    free(s->key_q);
+    free(s->key_s);
+    free(s->value_q);
+    free(s->value_s);
     memset(s, 0, sizeof(*s));
 }
 
-static int malloc_run_state(RunState *s, const Config *p)
+// int8 cache: one block per layer and tensor, so no single allocation is
+// large (the ESP32 heap is fragmented)
+static int malloc_kv_int8(RunState *s, const Config *p, int kv_dim)
+{
+    size_t n = p->n_layers;
+    s->key_q = calloc(n, sizeof(int8_t *));
+    s->value_q = calloc(n, sizeof(int8_t *));
+    s->key_s = calloc(n, sizeof(float *));
+    s->value_s = calloc(n, sizeof(float *));
+    s->kbuf = calloc(kv_dim, sizeof(float));
+    s->vbuf = calloc(kv_dim, sizeof(float));
+    if (!s->key_q || !s->value_q || !s->key_s || !s->value_s || !s->kbuf || !s->vbuf) {
+        return -1;
+    }
+    for (size_t l = 0; l < n; l++) {
+        s->key_q[l] = calloc((size_t)p->seq_len * kv_dim, 1);
+        s->value_q[l] = calloc((size_t)p->seq_len * kv_dim, 1);
+        s->key_s[l] = calloc((size_t)p->seq_len * p->n_kv_heads, sizeof(float));
+        s->value_s[l] = calloc((size_t)p->seq_len * p->n_kv_heads, sizeof(float));
+        if (!s->key_q[l] || !s->value_q[l] || !s->key_s[l] || !s->value_s[l]) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int malloc_run_state(RunState *s, const Config *p, int kv_int8)
 {
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
     memset(s, 0, sizeof(*s));
+    s->n_layers = p->n_layers;
+    s->kv_int8 = kv_int8;
     s->x = calloc(p->dim, sizeof(float));
     s->xb = calloc(p->dim, sizeof(float));
     s->xb2 = calloc(p->dim, sizeof(float));
     s->hb = calloc(p->hidden_dim, sizeof(float));
     s->hb2 = calloc(p->hidden_dim, sizeof(float));
     s->q = calloc(p->dim, sizeof(float));
-    s->key_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    int kv_ok;
+    if (kv_int8) {
+        kv_ok = malloc_kv_int8(s, p, kv_dim) == 0;
+    } else {
+        s->key_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
+        s->value_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
+        kv_ok = s->key_cache && s->value_cache;
+    }
     s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
     s->rope = calloc(p->dim / p->n_heads, sizeof(float));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
-        || !s->key_cache || !s->value_cache || !s->att || !s->logits || !s->rope) {
+        || !kv_ok || !s->att || !s->logits || !s->rope) {
         free_run_state(s);
         return -1;
     }
@@ -126,7 +176,8 @@ static void map_q8_weights(TransformerWeights *w, const Config *p, const uint8_t
     w->wcls = shared_weights ? w->token_embedding_table : q8_matrix(&ptr, p->vocab_size, p->dim);
 }
 
-int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len)
+int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len,
+                      int kv_int8)
 {
     memcpy(&t->config, checkpoint, sizeof(Config));
     if (format == CHECKPOINT_F32) {
@@ -147,7 +198,7 @@ int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat f
     if (max_seq_len > 0 && t->config.seq_len > max_seq_len) {
         t->config.seq_len = max_seq_len;
     }
-    return malloc_run_state(&t->state, &t->config);
+    return malloc_run_state(&t->state, &t->config, kv_int8);
 }
 
 void free_transformer(Transformer *t)
@@ -239,10 +290,28 @@ static void matmul(float *xout, const float *x, Matrix w, int n, int d)
     parallel_for(matmul_rows, &job, d);
 }
 
+// symmetric int8 with one scale per head
+static void quantize_heads(int8_t *q, float *scales, const float *x, int n_heads, int head_size)
+{
+    for (int h = 0; h < n_heads; h++) {
+        const float *xh = x + h * head_size;
+        float m = 0.0f;
+        for (int i = 0; i < head_size; i++) {
+            m = fmaxf(m, fabsf(xh[i]));
+        }
+        float scale = m / 127.0f;
+        float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int i = 0; i < head_size; i++) {
+            q[h * head_size + i] = (int8_t)lrintf(xh[i] * inv);
+        }
+        scales[h] = scale;
+    }
+}
+
 typedef struct {
     const Config *p;
     RunState *s;
-    int loff;
+    int layer;
     int pos;
 } AttentionJob;
 
@@ -254,16 +323,26 @@ static void attention_heads(void *ctx, int start, int end)
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
     int kv_mul = p->n_heads / p->n_kv_heads;
     int head_size = p->dim / p->n_heads;
-    int loff = job->loff;
+    int l = job->layer;
+    int loff = l * p->seq_len * kv_dim;
     int pos = job->pos;
     for (int h = start; h < end; h++) {
         const float *q = s->q + h * head_size;
         float *att = s->att + h * p->seq_len;
+        int kvh = h / kv_mul;
         for (int t = 0; t <= pos; t++) {
-            const float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
             float score = 0.0f;
-            for (int i = 0; i < head_size; i++) {
-                score += q[i] * k[i];
+            if (s->kv_int8) {
+                const int8_t *k = s->key_q[l] + t * kv_dim + kvh * head_size;
+                for (int i = 0; i < head_size; i++) {
+                    score += q[i] * k[i];
+                }
+                score *= s->key_s[l][t * p->n_kv_heads + kvh];
+            } else {
+                const float *k = s->key_cache + loff + t * kv_dim + kvh * head_size;
+                for (int i = 0; i < head_size; i++) {
+                    score += q[i] * k[i];
+                }
             }
             att[t] = score / sqrtf(head_size);
         }
@@ -272,10 +351,18 @@ static void attention_heads(void *ctx, int start, int end)
         float *xb = s->xb + h * head_size;
         memset(xb, 0, head_size * sizeof(float));
         for (int t = 0; t <= pos; t++) {
-            const float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
             float a = att[t];
-            for (int i = 0; i < head_size; i++) {
-                xb[i] += a * v[i];
+            if (s->kv_int8) {
+                const int8_t *v = s->value_q[l] + t * kv_dim + kvh * head_size;
+                a *= s->value_s[l][t * p->n_kv_heads + kvh];
+                for (int i = 0; i < head_size; i++) {
+                    xb[i] += a * v[i];
+                }
+            } else {
+                const float *v = s->value_cache + loff + t * kv_dim + kvh * head_size;
+                for (int i = 0; i < head_size; i++) {
+                    xb[i] += a * v[i];
+                }
             }
         }
     }
@@ -313,9 +400,14 @@ float *forward(Transformer *transformer, int token, int pos)
     for (int l = 0; l < p->n_layers; l++) {
         rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
 
-        int loff = l * p->seq_len * kv_dim;
-        s->k = s->key_cache + loff + pos * kv_dim;
-        s->v = s->value_cache + loff + pos * kv_dim;
+        if (s->kv_int8) {
+            s->k = s->kbuf;
+            s->v = s->vbuf;
+        } else {
+            int loff = l * p->seq_len * kv_dim;
+            s->k = s->key_cache + loff + pos * kv_dim;
+            s->v = s->value_cache + loff + pos * kv_dim;
+        }
 
         matmul(s->q, s->xb, matrix_rows(w->wq, (size_t)l * dim, dim), dim, dim);
         matmul(s->k, s->xb, matrix_rows(w->wk, (size_t)l * kv_dim, dim), dim, kv_dim);
@@ -336,7 +428,13 @@ float *forward(Transformer *transformer, int token, int pos)
             }
         }
 
-        AttentionJob att_job = {.p = p, .s = s, .loff = loff, .pos = pos};
+        if (s->kv_int8) {
+            int n_kv = p->n_kv_heads;
+            quantize_heads(s->key_q[l] + pos * kv_dim, s->key_s[l] + pos * n_kv, s->k, n_kv, head_size);
+            quantize_heads(s->value_q[l] + pos * kv_dim, s->value_s[l] + pos * n_kv, s->v, n_kv, head_size);
+        }
+
+        AttentionJob att_job = {.p = p, .s = s, .layer = l, .pos = pos};
         parallel_for(attention_heads, &att_job, p->n_heads);
 
         matmul(s->xb2, s->xb, matrix_rows(w->wo, (size_t)l * dim, dim), dim, dim);

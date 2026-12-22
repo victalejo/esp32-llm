@@ -1,5 +1,5 @@
 // Host build of the firmware's inference path, for checking it against llama2.c.
-// Usage: host_generate <model_image.bin> <prompt> <steps> <max_seq_len>
+// Usage: host_generate <model_image.bin> <prompt> <steps> <max_seq_len> <kv_int8>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +21,8 @@ static void print_piece(const char *piece)
 
 int main(int argc, char **argv)
 {
-    if (argc != 5) {
-        fprintf(stderr, "usage: %s <model_image.bin> <prompt> <steps> <max_seq_len>\n", argv[0]);
+    if (argc != 6) {
+        fprintf(stderr, "usage: %s <model_image.bin> <prompt> <steps> <max_seq_len> <kv_int8>\n", argv[0]);
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     }
     Transformer t;
     Tokenizer tok;
-    if (build_transformer(&t, image + h->checkpoint_offset, h->checkpoint_format, atoi(argv[4])) != 0
+    if (build_transformer(&t, image + h->checkpoint_offset, h->checkpoint_format, atoi(argv[4]), atoi(argv[5])) != 0
         || build_tokenizer(&tok, image + h->tokenizer_offset, t.config.vocab_size) != 0) {
         fprintf(stderr, "out of memory\n");
         return 1;

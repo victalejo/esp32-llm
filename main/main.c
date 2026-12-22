@@ -14,9 +14,10 @@
 
 static const char *TAG = "llm";
 
-// The KV cache is n_layers * seq_len * kv_dim * 8 bytes, so it is the first
-// thing to run out of RAM; cap the context length here.
-#define MAX_SEQ_LEN 128
+// The KV cache (int8, n_layers * seq_len * kv_dim * 2 bytes plus scales) is
+// what runs out of RAM first; cap the context length here.
+#define MAX_SEQ_LEN 256
+#define KV_INT8 1
 #define GEN_STEPS 120
 #define PROMPT "Once upon a time"
 
@@ -84,7 +85,8 @@ void app_main(void)
     size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     static Transformer transformer;
     static Tokenizer tokenizer;
-    if (build_transformer(&transformer, image + header->checkpoint_offset, header->checkpoint_format, MAX_SEQ_LEN) != 0) {
+    if (build_transformer(&transformer, image + header->checkpoint_offset, header->checkpoint_format, MAX_SEQ_LEN,
+                          KV_INT8) != 0) {
         ESP_LOGE(TAG, "out of memory for run state");
         return;
     }
