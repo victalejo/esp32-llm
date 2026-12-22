@@ -12,14 +12,18 @@ Un modelo de lenguaje pequeño ejecutándose completamente dentro de un ESP32 cl
 
 ## Modelo
 
-[`victalejocj/esp32-llm-es`](https://huggingface.co/victalejocj/esp32-llm-es): 2,5M de parámetros, entrenado con
-TinyStories en español. En la placa genera 9,0 tokens/s con el prompt «Había una vez».
+[`victalejocj/esp32-llm-es-int4`](https://huggingface.co/victalejocj/esp32-llm-es-int4): 2,5M de parámetros,
+entrenado con TinyStories en español y ajustado para pesos int4. En la placa genera 13,9 tokens/s con el
+prompt «Había una vez», con una imagen de 1,44 MB.
 
 ```sh
-curl -LO https://huggingface.co/victalejocj/esp32-llm-es/resolve/main/model.bin
-curl -LO https://huggingface.co/victalejocj/esp32-llm-es/resolve/main/tok.bin
-tools/flash_model.sh model.bin tok.bin
+curl -LO https://huggingface.co/victalejocj/esp32-llm-es-int4/resolve/main/model.bin
+curl -LO https://huggingface.co/victalejocj/esp32-llm-es-int4/resolve/main/tok.bin
+DTYPE=q4 tools/flash_model.sh model.bin tok.bin
 ```
+
+La versión int8, [`victalejocj/esp32-llm-es`](https://huggingface.co/victalejocj/esp32-llm-es), es algo mejor
+(pérdida 1,406 frente a 1,447) y más lenta: 9,0 tokens/s con `tools/flash_model.sh` (q8 por defecto).
 
 ## Estructura
 
