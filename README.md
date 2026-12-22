@@ -76,5 +76,6 @@ tools/pycheck/pycheck.py --board http://esp32-llm.local < aprobadas.jsonl > en_p
 - `main/`: firmware (ESP-IDF).
 - `components/micropython/`: MicroPython embebido (generado por `tools/gen_micropython.sh`) y `pyrun`, que
   ejecuta código bajo esos límites; `pyrun_core.c` lo comparten la placa y `tools/pycheck`.
-- `partitions.csv`: app de 1 MB y una partición `model` de ~2.9 MB para los pesos.
+- `partitions.csv`: app de 1,25 MB y una partición `model` de ~2,7 MB para los pesos, en `0x150000`.
+  Las versiones hasta `cd9286d` la tenían en `0x110000`: al actualizar, vuelve a grabar el modelo.
 - `tools/`: scripts del lado del Mac (exportación, cuantización, verificación).

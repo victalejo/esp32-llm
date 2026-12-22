@@ -188,7 +188,7 @@ def main():
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--dtype", choices=("q8", "q4", "f32"), default="q8",
                     help="weight format stored in the image (default: %(default)s)")
-    ap.add_argument("--max-size", type=lambda s: int(s, 0), default=0x2F0000,
+    ap.add_argument("--max-size", type=lambda s: int(s, 0), default=0x2B0000,
                     help="size of the model partition (default: %(default)#x)")
     args = ap.parse_args()
 

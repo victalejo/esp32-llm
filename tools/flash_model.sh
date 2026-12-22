@@ -18,4 +18,4 @@ image="$workdir/model_image.bin"
 
 python3 "$here/pack_model.py" "$1" "$2" -o "$image" --dtype "${DTYPE:-q8}"
 # offset of the "model" partition in partitions.csv
-esptool --port "$port" --baud "$baud" write-flash 0x110000 "$image"
+esptool --port "$port" --baud "$baud" write-flash 0x150000 "$image"
