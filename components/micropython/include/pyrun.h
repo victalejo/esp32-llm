@@ -33,3 +33,8 @@ int pyrun_init(size_t heap_bytes, size_t stack_bytes);
 pyrun_result_t pyrun(const char *source, unsigned int max_steps, int timeout_ms, pyrun_report_t *report);
 
 const char *pyrun_result_name(pyrun_result_t result);
+
+// One line for a report, the same on the board (/check) and in tools/pycheck:
+// result, steps, heap_used, time_us and message, tab-separated, ending in a
+// newline. Returns its length (at most cap - 1).
+size_t pyrun_format_report(const pyrun_report_t *report, char *buf, size_t cap);

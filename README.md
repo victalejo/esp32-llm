@@ -51,12 +51,26 @@ atrapar con `try`), 16 KB de heap, pila de C con chequeo (unos 25 niveles de rec
 Si el código se queda dentro de una función de C, como `sum(range(10**9))`, la tarea del intérprete se
 borra y se crea otra. Al arrancar, la placa corre una prueba de casos buenos y hostiles y la imprime por serie.
 
-Cuesta 140 KB de flash y unos 27 KB de RAM, y una verificación típica tarda 2-6 ms.
+Cuesta 140 KB de flash y unos 27 KB de RAM, y una verificación típica tarda 2-6 ms. La página también
+acepta `POST /check` con un programa (hasta 4 KB) y responde una línea: resultado (`pass`, `fail`,
+`error`, `steps`, `timeout`, `nomem`), pasos, heap, microsegundos y mensaje.
+
+Para filtrar datos de entrenamiento, `tools/pycheck` compila el mismo intérprete en el Mac (unas 760
+verificaciones/s) con límites un poco más holgados que los de la placa, medidos con los mismos programas
+en ambos lados: lo que rechaza, la placa también lo rechazaría. La pasada final se hace en la placa
+(unas 45/s):
+
+```sh
+tools/pycheck/build.sh
+# una tarea por línea: {"program": "def f(x): ...\nassert f(1) == 2\n"}
+tools/pycheck/pycheck.py < tareas.jsonl > en_mac.jsonl
+tools/pycheck/pycheck.py --board http://esp32-llm.local < aprobadas.jsonl > en_placa.jsonl
+```
 
 ## Estructura
 
 - `main/`: firmware (ESP-IDF).
 - `components/micropython/`: MicroPython embebido (generado por `tools/gen_micropython.sh`) y `pyrun`, que
-  ejecuta código bajo esos límites.
+  ejecuta código bajo esos límites; `pyrun_core.c` lo comparten la placa y `tools/pycheck`.
 - `partitions.csv`: app de 1 MB y una partición `model` de ~2.9 MB para los pesos.
 - `tools/`: scripts del lado del Mac (exportación, cuantización, verificación).

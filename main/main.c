@@ -13,6 +13,7 @@
 #include "model_image.h"
 #include "parallel.h"
 #include "pyrun.h"
+#include "pyrun_selftest.h"
 #include "web.h"
 
 static const char *TAG = "llm";
@@ -139,47 +140,16 @@ static int emit_web(void *ctx, const char *piece)
     return web_send(ctx, piece, strlen(piece));
 }
 
-// Checks the checker: each case must end the way it says, and the board must
-// keep running whatever the code does.
+// Checks the checker (see pyrun_selftest.h) with the model loaded and Wi-Fi up.
 static void pyrun_selftest(void)
 {
-    static const struct {
-        pyrun_result_t expected;
-        const char *source;
-    } cases[] = {
-        {PYRUN_PASS, "def suma_pares(xs):\n    return sum(x for x in xs if x % 2 == 0)\n"
-                     "assert suma_pares([1, 2, 3, 4]) == 6\nassert suma_pares([]) == 0\n"},
-        {PYRUN_FAIL, "def mayor(a, b):\n    return a if a < b else b\nassert mayor(2, 5) == 5\n"},
-        {PYRUN_ERROR, "def f(:\n    pass\n"},
-        {PYRUN_ERROR, "def f(x):\n    return y\nf(1)\n"},
-        {PYRUN_STEPS, "while True:\n    pass\n"},
-        // the abort unwinds past a bare except
-        {PYRUN_STEPS, "while True:\n    try:\n        while True:\n            pass\n    except:\n        pass\n"},
-        {PYRUN_TIMEOUT, "sum(range(10 ** 9))\n"}, // inside a built-in: the task is deleted
-        {PYRUN_PASS, "assert [x * x for x in range(4)] == [0, 1, 4, 9]\n"}, // and a new one works
-        {PYRUN_NOMEM, "x = 'a' * 10 ** 7\n"},
-        {PYRUN_PASS, "assert len('canción') == 7\nassert 2 ** 100 == 1267650600228229401496703205376\n"
-                     "assert 0.1 + 0.2 == 0.30000000000000004\nassert f'{7:03d}' == '007'\n"
-                     "assert sorted({'b': 1, 'a': 2}) == ['a', 'b']\nassert 'a,b'.split(',') == ['a', 'b']\n"},
-        // The compiler recurses per level of nesting and never checks the stack:
-        // pyrun refuses code nested deeper than its limit before compiling it.
-        {PYRUN_PASS, "x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n"},
-        {PYRUN_ERROR, "x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n"},
-        {PYRUN_PASS, "x = abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(1))))))))))))))))))))\n"},
-        {PYRUN_ERROR, "x = abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(1))))))))))))))))))))))))))))))\n"},
-        // recursion: a loop-free program is cut by the step budget, a deep one by
-        // the stack check; the ValueError reports how deep it got
-        {PYRUN_PASS, "def f(n):\n    return 0 if n == 0 else 1 + f(n - 1)\nassert f(20) == 20\n"},
-        {PYRUN_STEPS, "def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\nfib(25)\n"},
-        {PYRUN_ERROR, "d = 0\ndef f(n):\n    global d\n    d = n\n    f(n + 1)\ntry:\n    f(1)\nexcept RuntimeError:\n    raise ValueError(d)\n"},
-    };
-    int ok = 0, n = sizeof(cases) / sizeof(cases[0]);
+    int ok = 0, n = sizeof(pyrun_selftest_cases) / sizeof(pyrun_selftest_cases[0]);
     for (int i = 0; i < n; i++) {
         pyrun_report_t r;
-        pyrun_result_t got = pyrun(cases[i].source, PY_MAX_STEPS, PY_TIMEOUT_MS, &r);
-        ok += got == cases[i].expected;
+        pyrun_result_t got = pyrun(pyrun_selftest_cases[i].source, PY_MAX_STEPS, PY_TIMEOUT_MS, &r);
+        ok += got == pyrun_selftest_cases[i].expected;
         ESP_LOGI(TAG, "pyrun case %d: %s (expected %s), %u steps, %lld us, heap %u, stack free %u %s", i,
-                 pyrun_result_name(got), pyrun_result_name(cases[i].expected), r.steps, (long long)r.time_us,
+                 pyrun_result_name(got), pyrun_result_name(pyrun_selftest_cases[i].expected), r.steps, (long long)r.time_us,
                  (unsigned)r.heap_used, (unsigned)r.stack_free, r.message);
     }
     ESP_LOGI(TAG, "pyrun self-test: %d/%d as expected, free heap %u, lowest %u", ok, n,
@@ -199,8 +169,16 @@ static void serve_web(void)
     for (;;) {
         web_job_t *job;
         xQueueReceive(jobs, &job, portMAX_DELAY);
+        if (job->kind == WEB_JOB_CHECK) {
+            pyrun_report_t r;
+            pyrun(job->text, PY_MAX_STEPS, PY_TIMEOUT_MS, &r);
+            char line[256];
+            web_send(job, line, pyrun_format_report(&r, line, sizeof(line)));
+            web_job_done(job);
+            continue;
+        }
         float tok_s;
-        int n = generate(job->prompt, job->steps, job->temperature, emit_web, job, &tok_s);
+        int n = generate(job->text, job->steps, job->temperature, emit_web, job, &tok_s);
         char stats[64];
         // 0x1e never appears in the text: printable() drops control bytes
         int len = snprintf(stats, sizeof(stats), "\x1e{\"tokens\":%d,\"tok_s\":%.2f}\n", n, tok_s);

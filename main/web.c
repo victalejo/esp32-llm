@@ -50,21 +50,23 @@ static int query_int(const char *query, const char *key, int fallback)
     return query && httpd_query_key_value(query, key, val, sizeof(val)) == ESP_OK ? atoi(val) : fallback;
 }
 
-// POST /generate?steps=N&temp=T with the prompt as the body. The answer is the
-// generated text as it is produced, then 0x1e and a JSON line with the stats.
-static esp_err_t post_generate(httpd_req_t *req)
+// Admits a request as the next job with its body as text. Sets *out to the
+// job, or to NULL if the request was answered here; returns what the handler
+// should return.
+static esp_err_t begin_job(httpd_req_t *req, web_job_kind_t kind, size_t max_len, web_job_t **out)
 {
-    if (req->content_len > WEB_PROMPT_MAX) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "prompt too long");
+    *out = NULL;
+    if (req->content_len > max_len) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body too long");
     }
     if (xSemaphoreTake(s_free, 0) != pdTRUE) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "busy");
     }
-    web_job_t *job = calloc(1, sizeof(*job));
+    web_job_t *job = calloc(1, sizeof(*job) + req->content_len + 1);
     size_t got = 0;
     while (job && got < req->content_len) {
-        int n = httpd_req_recv(req, job->prompt + got, req->content_len - got);
+        int n = httpd_req_recv(req, job->text + got, req->content_len - got);
         if (n == HTTPD_SOCK_ERR_TIMEOUT) {
             continue;
         }
@@ -80,14 +82,39 @@ static esp_err_t post_generate(httpd_req_t *req)
         xSemaphoreGive(s_free);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    char query[64];
-    const char *q = httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK ? query : NULL;
-    job->steps = query_int(q, "steps", 200);
-    job->temperature = query_int(q, "temp", 80) / 100.0f; // hundredths
+    job->kind = kind;
     httpd_resp_set_type(job->req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(job->req, "Cache-Control", "no-store");
-    xQueueSend(s_jobs, &job, portMAX_DELAY); // never blocks: the semaphore admits one job
+    *out = job;
     return ESP_OK;
+}
+
+// POST /generate?steps=N&temp=T with the prompt as the body. The answer is the
+// generated text as it is produced, then 0x1e and a JSON line with the stats.
+static esp_err_t post_generate(httpd_req_t *req)
+{
+    web_job_t *job;
+    esp_err_t err = begin_job(req, WEB_JOB_GENERATE, WEB_PROMPT_MAX, &job);
+    if (job != NULL) {
+        char query[64];
+        const char *q = httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK ? query : NULL;
+        job->steps = query_int(q, "steps", 200);
+        job->temperature = query_int(q, "temp", 80) / 100.0f; // hundredths
+        xQueueSend(s_jobs, &job, portMAX_DELAY); // never blocks: the semaphore admits one job
+    }
+    return err;
+}
+
+// POST /check with a Python program as the body (e.g. a function and its
+// asserts). The answer is one line, as pyrun_format_report() writes it.
+static esp_err_t post_check(httpd_req_t *req)
+{
+    web_job_t *job;
+    esp_err_t err = begin_job(req, WEB_JOB_CHECK, WEB_CHECK_MAX, &job);
+    if (job != NULL) {
+        xQueueSend(s_jobs, &job, portMAX_DELAY);
+    }
+    return err;
 }
 
 int web_send(web_job_t *job, const char *data, size_t len)
@@ -162,7 +189,9 @@ int web_start(QueueHandle_t jobs)
     }
     static const httpd_uri_t index_uri = {.uri = "/", .method = HTTP_GET, .handler = get_index};
     static const httpd_uri_t generate_uri = {.uri = "/generate", .method = HTTP_POST, .handler = post_generate};
+    static const httpd_uri_t check_uri = {.uri = "/check", .method = HTTP_POST, .handler = post_check};
     httpd_register_uri_handler(server, &index_uri);
     httpd_register_uri_handler(server, &generate_uri);
+    httpd_register_uri_handler(server, &check_uri);
     return 0;
 }
