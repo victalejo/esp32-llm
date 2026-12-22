@@ -12,8 +12,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 port="${3:-${ESPPORT:-/dev/cu.usbserial-0001}}"
 # 115200 is the safe default: this board's USB-serial link drops bytes at 460800
 baud="${ESPBAUD:-115200}"
-image="$(mktemp -t model_image).bin"
-trap 'rm -f "$image"' EXIT
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+image="$workdir/model_image.bin"
 
 python3 "$here/pack_model.py" "$1" "$2" -o "$image"
 # offset of the "model" partition in partitions.csv
