@@ -51,11 +51,35 @@ static void free_run_state(RunState *s)
     memset(s, 0, sizeof(*s));
 }
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
+// The int8 cache is only read and written as whole 32-bit words (see
+// kv_word()), so on the ESP32 it can take the IRAM the code leaves free,
+// which allows no narrower access: that leaves the byte-addressable DRAM to
+// Wi-Fi. Blocks that do not fit there go to DRAM. Zeroed with word stores.
+static void *calloc_kv_words(size_t bytes)
+{
+#ifdef ESP_PLATFORM
+    uint32_t *p = heap_caps_malloc(bytes, MALLOC_CAP_32BIT);
+#else
+    uint32_t *p = malloc(bytes);
+#endif
+    for (size_t i = 0; p && i < bytes / 4; i++) {
+        p[i] = 0;
+    }
+    return p;
+}
+
 // int8 cache: one block per layer and tensor, so no single allocation is
 // large (the ESP32 heap is fragmented)
 static int malloc_kv_int8(RunState *s, const Config *p, int kv_dim)
 {
     size_t n = p->n_layers;
+    if ((p->dim / p->n_heads) % 4 != 0) {
+        return -1; // heads must be whole words
+    }
     s->key_q = calloc(n, sizeof(int8_t *));
     s->value_q = calloc(n, sizeof(int8_t *));
     s->key_s = calloc(n, sizeof(float *));
@@ -66,8 +90,8 @@ static int malloc_kv_int8(RunState *s, const Config *p, int kv_dim)
         return -1;
     }
     for (size_t l = 0; l < n; l++) {
-        s->key_q[l] = calloc((size_t)p->seq_len * kv_dim, 1);
-        s->value_q[l] = calloc((size_t)p->seq_len * kv_dim, 1);
+        s->key_q[l] = calloc_kv_words((size_t)p->seq_len * kv_dim);
+        s->value_q[l] = calloc_kv_words((size_t)p->seq_len * kv_dim);
         s->key_s[l] = calloc((size_t)p->seq_len * p->n_kv_heads, sizeof(float));
         s->value_s[l] = calloc((size_t)p->seq_len * p->n_kv_heads, sizeof(float));
         if (!s->key_q[l] || !s->value_q[l] || !s->key_s[l] || !s->value_s[l]) {
@@ -528,7 +552,14 @@ static void matmul(RunState *s, float *xout, const float *x, Matrix w, int n, in
     parallel_for(matmul_rows, &job, d);
 }
 
-// symmetric int8 with one scale per head
+// Word i of an int8 cache row. volatile keeps the compiler from narrowing it
+// to byte loads, which the ESP32's IRAM rejects (the cache may live there).
+static inline uint32_t kv_word(const int8_t *row, int i)
+{
+    return ((const volatile uint32_t *)row)[i];
+}
+
+// symmetric int8 with one scale per head; written a word at a time, see kv_word()
 static void quantize_heads(int8_t *q, float *scales, const float *x, int n_heads, int head_size)
 {
     for (int h = 0; h < n_heads; h++) {
@@ -539,8 +570,13 @@ static void quantize_heads(int8_t *q, float *scales, const float *x, int n_heads
         }
         float scale = m / 127.0f;
         float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-        for (int i = 0; i < head_size; i++) {
-            q[h * head_size + i] = (int8_t)lrintf(xh[i] * inv);
+        volatile uint32_t *qw = (volatile uint32_t *)(q + h * head_size);
+        for (int i = 0; i < head_size; i += 4) {
+            uint32_t w = 0;
+            for (int b = 0; b < 4; b++) {
+                w |= (uint32_t)(uint8_t)(int8_t)lrintf(xh[i + b] * inv) << (8 * b);
+            }
+            qw[i / 4] = w;
         }
         scales[h] = scale;
     }
@@ -574,8 +610,12 @@ static void attention_heads(void *ctx, int start, int end)
             float score = 0.0f;
             if (s->kv_int8) {
                 const int8_t *k = s->key_q[l] + t * kv_dim + kvh * head_size;
-                for (int i = 0; i < head_size; i++) {
-                    score += q[i] * k[i];
+                for (int i = 0; i < head_size; i += 4) {
+                    uint32_t w = kv_word(k, i / 4);
+                    score += q[i] * (int8_t)w;
+                    score += q[i + 1] * (int8_t)(w >> 8);
+                    score += q[i + 2] * (int8_t)(w >> 16);
+                    score += q[i + 3] * (int8_t)(w >> 24);
                 }
                 score *= s->key_s[l][t * p->n_kv_heads + kvh];
             } else {
@@ -595,8 +635,12 @@ static void attention_heads(void *ctx, int start, int end)
             if (s->kv_int8) {
                 const int8_t *v = s->value_q[l] + t * kv_dim + kvh * head_size;
                 a *= s->value_s[l][t * p->n_kv_heads + kvh];
-                for (int i = 0; i < head_size; i++) {
-                    xb[i] += a * v[i];
+                for (int i = 0; i < head_size; i += 4) {
+                    uint32_t w = kv_word(v, i / 4);
+                    xb[i] += a * (int8_t)w;
+                    xb[i + 1] += a * (int8_t)(w >> 8);
+                    xb[i + 2] += a * (int8_t)(w >> 16);
+                    xb[i + 3] += a * (int8_t)(w >> 24);
                 }
             } else {
                 const float *v = s->value_cache + loff + t * kv_dim + kvh * head_size;

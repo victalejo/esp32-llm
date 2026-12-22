@@ -150,7 +150,8 @@ static void serve_web(void)
         // 0x1e never appears in the text: printable() drops control bytes
         int len = snprintf(stats, sizeof(stats), "\x1e{\"tokens\":%d,\"tok_s\":%.2f}\n", n, tok_s);
         web_send(job, stats, len);
-        ESP_LOGI(TAG, "web: %d tokens, %.2f tok/s, temperature %.2f", n, tok_s, job->temperature);
+        ESP_LOGI(TAG, "web: %d tokens, %.2f tok/s, temperature %.2f, lowest free heap so far %u", n, tok_s,
+                 job->temperature, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
         web_job_done(job);
     }
 }
