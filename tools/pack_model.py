@@ -2,8 +2,10 @@
 """Pack a llama2.c checkpoint and tokenizer into an image for the "model" partition.
 
 With --dtype q8 (the default) the fp32 weights are converted to int8 with one
-fp32 scale per matrix row; norms stay fp32. The layout must match
-main/model_image.h and map_q8_weights() in main/llama2.c.
+fp32 scale per matrix row; norms stay fp32. With --dtype q4 they become int4
+in [-7, 7] with one fp16 scale per group of 32 weights (for models trained
+with tools/train/llm_es.py --qat-group 32). The layout must match
+main/model_image.h and map_q8_weights() / map_q4_weights() in main/llama2.c.
 """
 import argparse
 import struct
@@ -15,6 +17,8 @@ VERSION = 1
 HEADER_SIZE = 64
 FORMAT_F32 = 0
 FORMAT_Q8 = 1
+FORMAT_Q4 = 2
+Q4_GROUP = 32  # Q4_GROUP in main/llama2.h
 CONFIG_FORMAT = "<7i"  # dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len
 CONFIG_NAMES = ("dim", "hidden_dim", "n_layers", "n_heads", "n_kv_heads", "vocab_size", "seq_len")
 
@@ -84,6 +88,52 @@ def quantize_rows(t, rows, cols):
     return scales, q, max_err
 
 
+def fp16(v):
+    """v rounded to the nearest IEEE half, and its bits."""
+    bits = struct.pack("<e", v)
+    return struct.unpack("<e", bits)[0], bits
+
+
+def quantize_q4_rows(t, rows, cols):
+    """Rows of fp16 group scales then weights + 8 packed two per byte, low nibble first.
+
+    Same rounding as fake_int4() in tools/train/llm_es.py. Returns (bytes, max_err)."""
+    out = bytearray()
+    max_err = 0.0
+    for r in range(rows):
+        row = t[r * cols:(r + 1) * cols]
+        q = []
+        for g in range(0, cols, Q4_GROUP):
+            group = row[g:g + Q4_GROUP]
+            # at least the smallest normal half: the firmware's fp16_to_f32() skips subnormals
+            scale, bits = fp16(max(max(abs(v) for v in group) / 7, 2.0 ** -14))
+            out += bits
+            for v in group:
+                qv = max(-7, min(7, round(v / scale)))
+                q.append(qv)
+                max_err = max(max_err, abs(qv * scale - v))
+        out += bytes((q[i] + 8) | ((q[i + 1] + 8) << 4) for i in range(0, cols, 2))
+    return out, max_err
+
+
+def build_q4_checkpoint(cfg, shared, tensors):
+    if cfg["dim"] % 64 or cfg["hidden_dim"] % 64:
+        sys.exit("q4 needs dim and hidden_dim to be multiples of 64 (aligned rows)")
+    out = bytearray(struct.pack(CONFIG_FORMAT, *(cfg[k] for k in CONFIG_NAMES)))
+    out += struct.pack("<i", 1 if shared else 0)
+    worst = 0.0
+    for name, t, rows, cols in tensors:
+        if cols is None:
+            out += t.tobytes()
+            continue
+        data, err = quantize_q4_rows(t, rows, cols)
+        worst = max(worst, err)
+        out += data
+        out += b"\0" * (align(len(out)) - len(out))
+    print(f"q4: max abs quantization error {worst:.3g}")
+    return bytes(out)
+
+
 def build_q8_checkpoint(cfg, shared, tensors):
     out = bytearray(struct.pack(CONFIG_FORMAT, *(cfg[k] for k in CONFIG_NAMES)))
     out += struct.pack("<i", 1 if shared else 0)
@@ -106,7 +156,7 @@ def main():
     ap.add_argument("checkpoint", help="llama2.c model .bin (fp32)")
     ap.add_argument("tokenizer", help="llama2.c tokenizer .bin")
     ap.add_argument("-o", "--output", required=True)
-    ap.add_argument("--dtype", choices=("q8", "f32"), default="q8",
+    ap.add_argument("--dtype", choices=("q8", "q4", "f32"), default="q8",
                     help="weight format stored in the image (default: %(default)s)")
     ap.add_argument("--max-size", type=lambda s: int(s, 0), default=0x2F0000,
                     help="size of the model partition (default: %(default)#x)")
@@ -122,6 +172,9 @@ def main():
     if args.dtype == "q8":
         checkpoint = build_q8_checkpoint(cfg, shared, tensors)
         fmt = FORMAT_Q8
+    elif args.dtype == "q4":
+        checkpoint = build_q4_checkpoint(cfg, shared, tensors)
+        fmt = FORMAT_Q4
     else:
         fmt = FORMAT_F32
 

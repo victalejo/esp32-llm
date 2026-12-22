@@ -5,7 +5,10 @@
 #    (reference file given as $3)
 #  - q8 weights + int8 KV cache (the firmware's setup) reproduce
 #    test/expected_q8_stories260K.txt, which is also what the board prints
-# Usage: test/run_host_test.sh <stories260K.bin> <tok512.bin> <llama2c_reference.txt>
+# and, given the Spanish model (model.bin and tok.bin of
+# huggingface.co/victalejocj/esp32-llm-es; stories260K's sizes don't fit int4 rows):
+#  - q4 weights + int8 KV cache reproduce test/expected_q4_esp32-llm-es.txt
+# Usage: test/run_host_test.sh <stories260K.bin> <tok512.bin> <llama2c_reference.txt> [<es_model.bin> <es_tok.bin>]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -15,10 +18,10 @@ trap 'rm -rf "$work"' EXIT
     "$root/test/host_generate.c" "$root/test/parallel_host.c" "$root/main/llama2.c" -lm -o "$work/host_generate"
 
 status=0
-check() { # checkpoint tokenizer dtype kv_int8 expected_file
+check() { # checkpoint tokenizer dtype kv_int8 expected_file prompt
     python3 "$root/tools/pack_model.py" "$1" "$2" -o "$work/$3.img" --dtype "$3" >/dev/null
-    # same prompt, steps and context length as the firmware
-    "$work/host_generate" "$work/$3.img" "Once upon a time" 120 256 "$4" > "$work/$3.txt"
+    # same steps and context length as the firmware
+    "$work/host_generate" "$work/$3.img" "$6" 120 256 "$4" > "$work/$3.txt"
     if diff <(tr -d '\n' < "$5") <(tr -d '\n' < "$work/$3.txt") >/dev/null; then
         echo "PASS $3 (kv_int8=$4)"
     else
@@ -26,6 +29,11 @@ check() { # checkpoint tokenizer dtype kv_int8 expected_file
         status=1
     fi
 }
-check "$1" "$2" f32 0 "$3"
-check "$1" "$2" q8 1 "$root/test/expected_q8_stories260K.txt"
+check "$1" "$2" f32 0 "$3" "Once upon a time"
+check "$1" "$2" q8 1 "$root/test/expected_q8_stories260K.txt" "Once upon a time"
+if [ $# -ge 5 ]; then
+    check "$4" "$5" q4 1 "$root/test/expected_q4_esp32-llm-es.txt" "Había una vez"
+else
+    echo "SKIP q4 (pass the Spanish model.bin and tok.bin)"
+fi
 exit $status

@@ -31,6 +31,9 @@ static void free_run_state(RunState *s)
     free(s->rope);
     free(s->kbuf);
     free(s->vbuf);
+    free(s->xq);
+    free(s->xq_scale);
+    free(s->xq_sum);
     for (int l = 0; l < s->n_layers; l++) {
         if (s->key_q) {
             free(s->key_q[l]);
@@ -97,8 +100,12 @@ static int malloc_run_state(RunState *s, const Config *p, int kv_int8)
     s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
     s->rope = calloc(p->dim / p->n_heads, sizeof(float));
+    int max_n = p->dim > p->hidden_dim ? p->dim : p->hidden_dim;
+    s->xq = calloc(max_n + 2, sizeof(int16_t)); // the last ldinc reads one pair past the end
+    s->xq_scale = calloc(max_n / Q4_GROUP + 1, sizeof(float));
+    s->xq_sum = calloc(max_n / Q4_GROUP + 1, sizeof(int32_t));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
-        || !kv_ok || !s->att || !s->logits || !s->rope) {
+        || !kv_ok || !s->att || !s->logits || !s->rope || !s->xq || !s->xq_scale || !s->xq_sum) {
         free_run_state(s);
         return -1;
     }
@@ -151,6 +158,14 @@ static Matrix q8_matrix(const uint8_t **ptr, size_t rows, size_t cols)
     return m;
 }
 
+// layout written by tools/pack_model.py: rows of Q4_ROW_BYTES(cols), 4-byte aligned when cols % 64 == 0
+static Matrix q4_matrix(const uint8_t **ptr, size_t rows, size_t cols)
+{
+    Matrix m = {.q4 = *ptr};
+    *ptr = align4(*ptr + rows * Q4_ROW_BYTES(cols));
+    return m;
+}
+
 static const float *f32_vector(const uint8_t **ptr, size_t n)
 {
     const float *v = (const float *)*ptr;
@@ -176,6 +191,24 @@ static void map_q8_weights(TransformerWeights *w, const Config *p, const uint8_t
     w->wcls = shared_weights ? w->token_embedding_table : q8_matrix(&ptr, p->vocab_size, p->dim);
 }
 
+static void map_q4_weights(TransformerWeights *w, const Config *p, const uint8_t *ptr, int shared_weights)
+{
+    size_t n_layers = p->n_layers;
+    size_t kv_dim = (size_t)p->dim * p->n_kv_heads / p->n_heads;
+    w->token_embedding_table = q4_matrix(&ptr, p->vocab_size, p->dim);
+    w->rms_att_weight = f32_vector(&ptr, n_layers * p->dim);
+    w->wq = q4_matrix(&ptr, n_layers * p->dim, p->dim);
+    w->wk = q4_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wv = q4_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wo = q4_matrix(&ptr, n_layers * p->dim, p->dim);
+    w->rms_ffn_weight = f32_vector(&ptr, n_layers * p->dim);
+    w->w1 = q4_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
+    w->w2 = q4_matrix(&ptr, n_layers * p->dim, p->hidden_dim);
+    w->w3 = q4_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
+    w->rms_final_weight = f32_vector(&ptr, p->dim);
+    w->wcls = shared_weights ? w->token_embedding_table : q4_matrix(&ptr, p->vocab_size, p->dim);
+}
+
 int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len,
                       int kv_int8)
 {
@@ -187,11 +220,17 @@ int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat f
         const float *weights = (const float *)checkpoint + sizeof(Config) / sizeof(float);
         // the checkpoint's seq_len determines the layout, so map before capping it
         map_f32_weights(&t->weights, &t->config, weights, shared_weights);
-    } else if (format == CHECKPOINT_Q8) {
+    } else if (format == CHECKPOINT_Q8 || format == CHECKPOINT_Q4) {
         int32_t shared_weights;
         memcpy(&shared_weights, (const uint8_t *)checkpoint + sizeof(Config), sizeof(shared_weights));
-        map_q8_weights(&t->weights, &t->config,
-                       (const uint8_t *)checkpoint + sizeof(Config) + sizeof(shared_weights), shared_weights);
+        const uint8_t *ptr = (const uint8_t *)checkpoint + sizeof(Config) + sizeof(shared_weights);
+        if (format == CHECKPOINT_Q8) {
+            map_q8_weights(&t->weights, &t->config, ptr, shared_weights);
+        } else if (t->config.dim % 64 == 0 && t->config.hidden_dim % 64 == 0) {
+            map_q4_weights(&t->weights, &t->config, ptr, shared_weights);
+        } else {
+            return -1; // q4 rows are only 4-byte aligned for multiples of 64 columns
+        }
     } else {
         return -1;
     }
@@ -241,7 +280,9 @@ static void softmax(float *x, int size)
 // rows [row, ...) of a matrix stack with cols columns
 static Matrix matrix_rows(Matrix m, size_t row, size_t cols)
 {
-    if (m.q) {
+    if (m.q4) {
+        m.q4 += row * Q4_ROW_BYTES(cols);
+    } else if (m.q) {
         m.q += row * cols;
         m.s += row;
     } else {
@@ -250,18 +291,126 @@ static Matrix matrix_rows(Matrix m, size_t row, size_t cols)
     return m;
 }
 
+// IEEE half to float for the scales, which tools/pack_model.py keeps positive and
+// normal (>= 2^-14): rebias the exponent from 15 to 127
+static inline __attribute__((always_inline)) float fp16_to_f32(uint16_t h)
+{
+    uint32_t bits = ((uint32_t)h << 13) + ((uint32_t)(127 - 15) << 23);
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 typedef struct {
     float *xout;
     const float *x;
     Matrix w;
     int n;
+    const RunState *s; // int8 copy of x for int4 weights
 } MatmulJob;
+
+// Dot product of one group: Q4_GROUP int4 weights (4 words, stored + 8) and x as
+// pairs. Masking a weight word with 0x000F000F after shifting it by 4*s leaves
+// weights s and s + 4 in its two 16-bit halves, so quantize_input() stores x in
+// the same order: x[s], x[s + 4] for s = 0..3 in every block of 8.
+#if defined(__XTENSA__)
+// MAC16: each mula multiplies-accumulates one 16-bit half and the .ldinc forms
+// load the next x pair in the same instruction. The interrupt handlers save
+// ACC and M0-M3 (xthal_save_extra_nw).
+#define Q4_WORD(off)                                         \
+    "l32i %[b], %[w], " #off "\n"                             \
+    "and %[p], %[b], %[mask]\n"                               \
+    "mula.da.ll.ldinc m1, %[xp], m0, %[p]\n"                  \
+    "mula.da.hh m0, %[p]\n"                                   \
+    "srli %[t], %[b], 4\n"                                    \
+    "and %[p], %[t], %[mask]\n"                               \
+    "mula.da.ll.ldinc m0, %[xp], m1, %[p]\n"                  \
+    "mula.da.hh m1, %[p]\n"                                   \
+    "srli %[t], %[b], 8\n"                                    \
+    "and %[p], %[t], %[mask]\n"                               \
+    "mula.da.ll.ldinc m1, %[xp], m0, %[p]\n"                  \
+    "mula.da.hh m0, %[p]\n"                                   \
+    "srli %[t], %[b], 12\n"                                   \
+    "and %[p], %[t], %[mask]\n"                               \
+    "mula.da.ll.ldinc m0, %[xp], m1, %[p]\n"                  \
+    "mula.da.hh m1, %[p]\n"
+
+static inline __attribute__((always_inline)) int32_t dot_q4_group(const uint32_t *w, const int16_t *x)
+{
+    int32_t acc;
+    uint32_t b, p, t;
+    const int16_t *xp = x - 2; // ldinc increments before loading
+    __asm__ volatile("ldinc m0, %[xp]\n"
+                     // first pair with mul instead of mula: resets ACC without a wsr
+                     "l32i %[b], %[w], 0\n"
+                     "and %[p], %[b], %[mask]\n"
+                     "mul.da.ll m0, %[p]\n"
+                     "ldinc m1, %[xp]\n"
+                     "mula.da.hh m0, %[p]\n"
+                     "srli %[t], %[b], 4\n"
+                     "and %[p], %[t], %[mask]\n"
+                     "mula.da.ll.ldinc m0, %[xp], m1, %[p]\n"
+                     "mula.da.hh m1, %[p]\n"
+                     "srli %[t], %[b], 8\n"
+                     "and %[p], %[t], %[mask]\n"
+                     "mula.da.ll.ldinc m1, %[xp], m0, %[p]\n"
+                     "mula.da.hh m0, %[p]\n"
+                     "srli %[t], %[b], 12\n"
+                     "and %[p], %[t], %[mask]\n"
+                     "mula.da.ll.ldinc m0, %[xp], m1, %[p]\n"
+                     "mula.da.hh m1, %[p]\n"
+                     Q4_WORD(4) Q4_WORD(8) Q4_WORD(12)
+                     "rsr.acclo %[acc]\n"
+                     : [acc] "=a"(acc), [b] "=&a"(b), [p] "=&a"(p), [t] "=&a"(t), [xp] "+a"(xp)
+                     : [w] "a"(w), [mask] "a"(0x000F000Fu)
+                     : "memory");
+    return acc;
+}
+#else
+static inline int32_t dot_q4_group(const uint32_t *w, const int16_t *x)
+{
+    int32_t acc = 0;
+    for (int k = 0; k < Q4_GROUP / 8; k++, x += 8) {
+        for (int s = 0; s < 4; s++) {
+            uint32_t p = (w[k] >> (4 * s)) & 0x000F000Fu;
+            acc += (int32_t)(p & 0xffff) * x[2 * s] + (int32_t)(p >> 16) * x[2 * s + 1];
+        }
+    }
+    return acc;
+}
+#endif
+
+// int4 rows times int8 x: integer products within a group, one float multiply per group
+static void matmul_rows_q4(const MatmulJob *job, int start, int end)
+{
+    int n = job->n;
+    int groups = n / Q4_GROUP;
+    const int16_t *xq = job->s->xq;
+    const float *xs = job->s->xq_scale;
+    const int32_t *xsum = job->s->xq_sum;
+    for (int i = start; i < end; i++) {
+        const uint8_t *row = job->w.q4 + (size_t)i * Q4_ROW_BYTES(n);
+        const uint16_t *scales = (const uint16_t *)row;
+        const uint32_t *packed = (const uint32_t *)(row + groups * 2);
+        float val = 0.0f;
+        for (int g = 0; g < groups; g++, packed += Q4_GROUP / 8) {
+            int32_t acc = dot_q4_group(packed, xq + g * Q4_GROUP);
+            acc -= 8 * xsum[g]; // undo the +8 offset of every weight at once
+            val += (float)acc * fp16_to_f32(scales[g]) * xs[g];
+        }
+        job->xout[i] = val;
+    }
+}
 
 static void matmul_rows(void *ctx, int start, int end)
 {
     const MatmulJob *job = ctx;
     const float *x = job->x;
     int n = job->n;
+    if (job->w.q4) {
+        matmul_rows_q4(job, start, end);
+        return;
+    }
     if (job->w.q) {
         for (int i = start; i < end; i++) {
             const int8_t *row = job->w.q + (size_t)i * n;
@@ -283,10 +432,41 @@ static void matmul_rows(void *ctx, int start, int end)
     }
 }
 
-// W (d,n) @ x (n,) -> xout (d,), rows split across cores
-static void matmul(float *xout, const float *x, Matrix w, int n, int d)
+// symmetric int8 per group of Q4_GROUP, plus each group's sum for the int4 offset
+static void quantize_input(RunState *s, const float *x, int n)
 {
-    MatmulJob job = {.xout = xout, .x = x, .w = w, .n = n};
+    for (int g = 0; g < n / Q4_GROUP; g++) {
+        const float *xg = x + g * Q4_GROUP;
+        // plain compares and one division: fmaxf() and divisions are library calls on the ESP32
+        float m = 0.0f;
+        for (int i = 0; i < Q4_GROUP; i++) {
+            float a = fabsf(xg[i]);
+            m = a > m ? a : m;
+        }
+        float scale = m * (1.0f / 127.0f);
+        float inv = m > 0.0f ? 127.0f / m : 0.0f;
+        int32_t sum = 0;
+        for (int i = 0; i < Q4_GROUP; i++) {
+            // round half away from zero; roundf() is a slow library call on the ESP32
+            float v = xg[i] * inv;
+            int8_t q = (int8_t)(v >= 0.0f ? (int32_t)(v + 0.5f) : -(int32_t)(0.5f - v));
+            // pair order of dot_q4_group(): within each 8, x[s] and x[s + 4] side by side
+            int k = i % 8;
+            s->xq[g * Q4_GROUP + i / 8 * 8 + (k < 4 ? 2 * k : 2 * (k - 4) + 1)] = q;
+            sum += q;
+        }
+        s->xq_scale[g] = scale;
+        s->xq_sum[g] = sum;
+    }
+}
+
+// W (d,n) @ x (n,) -> xout (d,), rows split across cores
+static void matmul(RunState *s, float *xout, const float *x, Matrix w, int n, int d)
+{
+    if (w.q4) {
+        quantize_input(s, x, n);
+    }
+    MatmulJob job = {.xout = xout, .x = x, .w = w, .n = n, .s = s};
     parallel_for(matmul_rows, &job, d);
 }
 
@@ -380,7 +560,14 @@ float *forward(Transformer *transformer, int token, int pos)
     int head_size = dim / p->n_heads;
 
     Matrix emb = matrix_rows(w->token_embedding_table, token, dim);
-    if (emb.q) {
+    if (emb.q4) {
+        const uint16_t *scales = (const uint16_t *)emb.q4;
+        const uint8_t *packed = emb.q4 + dim / Q4_GROUP * 2;
+        for (int i = 0; i < dim; i++) {
+            int q = (i & 1 ? packed[i / 2] >> 4 : packed[i / 2] & 15) - 8;
+            x[i] = q * fp16_to_f32(scales[i / Q4_GROUP]);
+        }
+    } else if (emb.q) {
         for (int i = 0; i < dim; i++) {
             x[i] = emb.q[i] * emb.s[0];
         }
@@ -409,9 +596,9 @@ float *forward(Transformer *transformer, int token, int pos)
             s->v = s->value_cache + loff + pos * kv_dim;
         }
 
-        matmul(s->q, s->xb, matrix_rows(w->wq, (size_t)l * dim, dim), dim, dim);
-        matmul(s->k, s->xb, matrix_rows(w->wk, (size_t)l * kv_dim, dim), dim, kv_dim);
-        matmul(s->v, s->xb, matrix_rows(w->wv, (size_t)l * kv_dim, dim), dim, kv_dim);
+        matmul(s, s->q, s->xb, matrix_rows(w->wq, (size_t)l * dim, dim), dim, dim);
+        matmul(s, s->k, s->xb, matrix_rows(w->wk, (size_t)l * kv_dim, dim), dim, kv_dim);
+        matmul(s, s->v, s->xb, matrix_rows(w->wv, (size_t)l * kv_dim, dim), dim, kv_dim);
 
         // RoPE: rotate q and k in each head
         for (int i = 0; i < dim; i += 2) {
@@ -437,7 +624,7 @@ float *forward(Transformer *transformer, int token, int pos)
         AttentionJob att_job = {.p = p, .s = s, .layer = l, .pos = pos};
         parallel_for(attention_heads, &att_job, p->n_heads);
 
-        matmul(s->xb2, s->xb, matrix_rows(w->wo, (size_t)l * dim, dim), dim, dim);
+        matmul(s, s->xb2, s->xb, matrix_rows(w->wo, (size_t)l * dim, dim), dim, dim);
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb2[i];
         }
@@ -445,22 +632,22 @@ float *forward(Transformer *transformer, int token, int pos)
         rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim);
 
         // FFN: w2(silu(w1(x)) * w3(x))
-        matmul(s->hb, s->xb, matrix_rows(w->w1, (size_t)l * hidden_dim, dim), dim, hidden_dim);
-        matmul(s->hb2, s->xb, matrix_rows(w->w3, (size_t)l * hidden_dim, dim), dim, hidden_dim);
+        matmul(s, s->hb, s->xb, matrix_rows(w->w1, (size_t)l * hidden_dim, dim), dim, hidden_dim);
+        matmul(s, s->hb2, s->xb, matrix_rows(w->w3, (size_t)l * hidden_dim, dim), dim, hidden_dim);
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
             val *= (1.0f / (1.0f + expf(-val)));
             val *= s->hb2[i];
             s->hb[i] = val;
         }
-        matmul(s->xb, s->hb, matrix_rows(w->w2, (size_t)l * dim, hidden_dim), hidden_dim, dim);
+        matmul(s, s->xb, s->hb, matrix_rows(w->w2, (size_t)l * dim, hidden_dim), hidden_dim, dim);
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
         }
     }
 
     rmsnorm(x, x, w->rms_final_weight, dim);
-    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    matmul(s, s->logits, x, w->wcls, p->dim, p->vocab_size);
     return s->logits;
 }
 

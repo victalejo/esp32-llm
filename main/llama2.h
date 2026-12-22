@@ -17,13 +17,20 @@ typedef struct {
 typedef enum {
     CHECKPOINT_F32 = 0, // llama2.c checkpoint, fp32 weights
     CHECKPOINT_Q8 = 1,  // int8 weights with one fp32 scale per row (tools/pack_model.py)
+    CHECKPOINT_Q4 = 2,  // int4 weights with one fp16 scale per group of Q4_GROUP (tools/pack_model.py)
 } CheckpointFormat;
 
-// A stack of row-major matrices: fp32 (f) or int8 with per-row scales (q, s).
+// int4 rows: cols / Q4_GROUP fp16 scales, then cols / 2 bytes of weights + 8 (low nibble first)
+#define Q4_GROUP 32
+#define Q4_ROW_BYTES(cols) ((cols) / Q4_GROUP * 2 + (cols) / 2)
+
+// A stack of row-major matrices: fp32 (f), int8 with per-row scales (q, s)
+// or int4 rows with per-group scales (q4).
 typedef struct {
     const float *f;
     const int8_t *q;
     const float *s;
+    const uint8_t *q4;
 } Matrix;
 
 typedef struct {
@@ -53,6 +60,11 @@ typedef struct {
     int8_t **key_q, **value_q;
     float **key_s, **value_s;
     float *kbuf, *vbuf; // (kv_dim,) current key/value before quantization
+    // matmul input as int8 per group of Q4_GROUP, for int4 weights: values (held in
+    // int16 and ordered for dot_q4_group()), scales, sums
+    int16_t *xq;
+    float *xq_scale;
+    int32_t *xq_sum;
 } RunState;
 
 typedef struct {
