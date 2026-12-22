@@ -1,0 +1,423 @@
+// Inference for Llama-2 style transformers on the ESP32.
+// Ported from llama2.c by Andrej Karpathy (MIT, see LICENSE.llama2c).
+// Differences from run.c: weights are read in place from a flash mapping,
+// the KV cache is capped to max_seq_len, and there is no file I/O or exit().
+
+#include "llama2.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ----------------------------------------------------------------------------
+// Transformer
+
+static void free_run_state(RunState *s)
+{
+    free(s->x);
+    free(s->xb);
+    free(s->xb2);
+    free(s->hb);
+    free(s->hb2);
+    free(s->q);
+    free(s->att);
+    free(s->logits);
+    free(s->key_cache);
+    free(s->value_cache);
+    memset(s, 0, sizeof(*s));
+}
+
+static int malloc_run_state(RunState *s, const Config *p)
+{
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    memset(s, 0, sizeof(*s));
+    s->x = calloc(p->dim, sizeof(float));
+    s->xb = calloc(p->dim, sizeof(float));
+    s->xb2 = calloc(p->dim, sizeof(float));
+    s->hb = calloc(p->hidden_dim, sizeof(float));
+    s->hb2 = calloc(p->hidden_dim, sizeof(float));
+    s->q = calloc(p->dim, sizeof(float));
+    s->key_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->value_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
+    s->logits = calloc(p->vocab_size, sizeof(float));
+    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
+        || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
+        free_run_state(s);
+        return -1;
+    }
+    return 0;
+}
+
+static void memory_map_weights(TransformerWeights *w, const Config *p, const float *ptr, int shared_weights)
+{
+    int head_size = p->dim / p->n_heads;
+    size_t n_layers = p->n_layers;
+    w->token_embedding_table = ptr;
+    ptr += (size_t)p->vocab_size * p->dim;
+    w->rms_att_weight = ptr;
+    ptr += n_layers * p->dim;
+    w->wq = ptr;
+    ptr += n_layers * p->dim * (p->n_heads * head_size);
+    w->wk = ptr;
+    ptr += n_layers * p->dim * (p->n_kv_heads * head_size);
+    w->wv = ptr;
+    ptr += n_layers * p->dim * (p->n_kv_heads * head_size);
+    w->wo = ptr;
+    ptr += n_layers * (p->n_heads * head_size) * p->dim;
+    w->rms_ffn_weight = ptr;
+    ptr += n_layers * p->dim;
+    w->w1 = ptr;
+    ptr += n_layers * p->dim * p->hidden_dim;
+    w->w2 = ptr;
+    ptr += n_layers * p->hidden_dim * p->dim;
+    w->w3 = ptr;
+    ptr += n_layers * p->dim * p->hidden_dim;
+    w->rms_final_weight = ptr;
+    ptr += p->dim;
+    ptr += p->seq_len * head_size / 2; // skip legacy freq_cis_real
+    ptr += p->seq_len * head_size / 2; // skip legacy freq_cis_imag
+    w->wcls = shared_weights ? w->token_embedding_table : ptr;
+}
+
+int build_transformer(Transformer *t, const void *checkpoint, int max_seq_len)
+{
+    memcpy(&t->config, checkpoint, sizeof(Config));
+    // a negative vocab size is the legacy signal for unshared classifier weights
+    int shared_weights = t->config.vocab_size > 0 ? 1 : 0;
+    t->config.vocab_size = abs(t->config.vocab_size);
+    const float *weights = (const float *)checkpoint + sizeof(Config) / sizeof(float);
+    // map weights with the checkpoint's seq_len (it determines the layout),
+    // then cap seq_len so the KV cache fits in RAM
+    memory_map_weights(&t->weights, &t->config, weights, shared_weights);
+    if (max_seq_len > 0 && t->config.seq_len > max_seq_len) {
+        t->config.seq_len = max_seq_len;
+    }
+    return malloc_run_state(&t->state, &t->config);
+}
+
+void free_transformer(Transformer *t)
+{
+    free_run_state(&t->state);
+}
+
+static void rmsnorm(float *o, const float *x, const float *weight, int size)
+{
+    float ss = 0.0f;
+    for (int j = 0; j < size; j++) {
+        ss += x[j] * x[j];
+    }
+    ss /= size;
+    ss += 1e-5f;
+    ss = 1.0f / sqrtf(ss);
+    for (int j = 0; j < size; j++) {
+        o[j] = weight[j] * (ss * x[j]);
+    }
+}
+
+static void softmax(float *x, int size)
+{
+    float max_val = x[0];
+    for (int i = 1; i < size; i++) {
+        if (x[i] > max_val) {
+            max_val = x[i];
+        }
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < size; i++) {
+        x[i] = expf(x[i] - max_val);
+        sum += x[i];
+    }
+    for (int i = 0; i < size; i++) {
+        x[i] /= sum;
+    }
+}
+
+// W (d,n) @ x (n,) -> xout (d,)
+static void matmul(float *xout, const float *x, const float *w, int n, int d)
+{
+    for (int i = 0; i < d; i++) {
+        float val = 0.0f;
+        const float *row = w + (size_t)i * n;
+        for (int j = 0; j < n; j++) {
+            val += row[j] * x[j];
+        }
+        xout[i] = val;
+    }
+}
+
+float *forward(Transformer *transformer, int token, int pos)
+{
+    const Config *p = &transformer->config;
+    const TransformerWeights *w = &transformer->weights;
+    RunState *s = &transformer->state;
+    float *x = s->x;
+    int dim = p->dim;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    int hidden_dim = p->hidden_dim;
+    int head_size = dim / p->n_heads;
+
+    memcpy(x, w->token_embedding_table + (size_t)token * dim, dim * sizeof(*x));
+
+    for (int l = 0; l < p->n_layers; l++) {
+        rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
+
+        int loff = l * p->seq_len * kv_dim;
+        s->k = s->key_cache + loff + pos * kv_dim;
+        s->v = s->value_cache + loff + pos * kv_dim;
+
+        matmul(s->q, s->xb, w->wq + (size_t)l * dim * dim, dim, dim);
+        matmul(s->k, s->xb, w->wk + (size_t)l * dim * kv_dim, dim, kv_dim);
+        matmul(s->v, s->xb, w->wv + (size_t)l * dim * kv_dim, dim, kv_dim);
+
+        // RoPE: rotate q and k in each head
+        for (int i = 0; i < dim; i += 2) {
+            int head_dim = i % head_size;
+            float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
+            float val = pos * freq;
+            float fcr = cosf(val);
+            float fci = sinf(val);
+            int rotn = i < kv_dim ? 2 : 1;
+            for (int v = 0; v < rotn; v++) {
+                float *vec = v == 0 ? s->q : s->k;
+                float v0 = vec[i];
+                float v1 = vec[i + 1];
+                vec[i] = v0 * fcr - v1 * fci;
+                vec[i + 1] = v0 * fci + v1 * fcr;
+            }
+        }
+
+        for (int h = 0; h < p->n_heads; h++) {
+            const float *q = s->q + h * head_size;
+            float *att = s->att + h * p->seq_len;
+            for (int t = 0; t <= pos; t++) {
+                const float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                float score = 0.0f;
+                for (int i = 0; i < head_size; i++) {
+                    score += q[i] * k[i];
+                }
+                att[t] = score / sqrtf(head_size);
+            }
+            softmax(att, pos + 1);
+
+            float *xb = s->xb + h * head_size;
+            memset(xb, 0, head_size * sizeof(float));
+            for (int t = 0; t <= pos; t++) {
+                const float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
+                float a = att[t];
+                for (int i = 0; i < head_size; i++) {
+                    xb[i] += a * v[i];
+                }
+            }
+        }
+
+        matmul(s->xb2, s->xb, w->wo + (size_t)l * dim * dim, dim, dim);
+        for (int i = 0; i < dim; i++) {
+            x[i] += s->xb2[i];
+        }
+
+        rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim);
+
+        // FFN: w2(silu(w1(x)) * w3(x))
+        matmul(s->hb, s->xb, w->w1 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
+        matmul(s->hb2, s->xb, w->w3 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
+        for (int i = 0; i < hidden_dim; i++) {
+            float val = s->hb[i];
+            val *= (1.0f / (1.0f + expf(-val)));
+            val *= s->hb2[i];
+            s->hb[i] = val;
+        }
+        matmul(s->xb, s->hb, w->w2 + (size_t)l * dim * hidden_dim, hidden_dim, dim);
+        for (int i = 0; i < dim; i++) {
+            x[i] += s->xb[i];
+        }
+    }
+
+    rmsnorm(x, x, w->rms_final_weight, dim);
+    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    return s->logits;
+}
+
+// ----------------------------------------------------------------------------
+// BPE tokenizer
+
+static int compare_tokens(const void *a, const void *b)
+{
+    return strcmp(((const TokenIndex *)a)->str, ((const TokenIndex *)b)->str);
+}
+
+int build_tokenizer(Tokenizer *t, const void *data, int vocab_size)
+{
+    const uint8_t *p = data;
+    memset(t, 0, sizeof(*t));
+    t->vocab_size = vocab_size;
+    t->vocab = calloc(vocab_size, sizeof(char *));
+    t->vocab_scores = malloc(vocab_size * sizeof(float));
+    if (!t->vocab || !t->vocab_scores) {
+        free_tokenizer(t);
+        return -1;
+    }
+    for (int i = 0; i < 256; i++) {
+        t->byte_pieces[i * 2] = (unsigned char)i;
+        t->byte_pieces[i * 2 + 1] = '\0';
+    }
+    // the source may be unaligned flash memory, so copy every field
+    memcpy(&t->max_token_length, p, sizeof(int));
+    p += sizeof(int);
+    for (int i = 0; i < vocab_size; i++) {
+        int len;
+        memcpy(t->vocab_scores + i, p, sizeof(float));
+        p += sizeof(float);
+        memcpy(&len, p, sizeof(int));
+        p += sizeof(int);
+        t->vocab[i] = malloc(len + 1);
+        if (!t->vocab[i]) {
+            free_tokenizer(t);
+            return -1;
+        }
+        memcpy(t->vocab[i], p, len);
+        t->vocab[i][len] = '\0';
+        p += len;
+    }
+    return 0;
+}
+
+void free_tokenizer(Tokenizer *t)
+{
+    if (t->vocab) {
+        for (int i = 0; i < t->vocab_size; i++) {
+            free(t->vocab[i]);
+        }
+    }
+    free(t->vocab);
+    free(t->vocab_scores);
+    free(t->sorted_vocab);
+    memset(t, 0, sizeof(*t));
+}
+
+const char *decode(Tokenizer *t, int prev_token, int token)
+{
+    const char *piece = t->vocab[token];
+    // following BOS, sentencepiece strips the leading whitespace
+    if (prev_token == 1 && piece[0] == ' ') {
+        piece++;
+    }
+    // raw byte tokens look like '<0x01>'
+    unsigned char byte_val;
+    if (sscanf(piece, "<0x%02hhX>", &byte_val) == 1) {
+        piece = (const char *)t->byte_pieces + byte_val * 2;
+    }
+    return piece;
+}
+
+static int str_lookup(const char *str, const TokenIndex *sorted_vocab, int vocab_size)
+{
+    TokenIndex tok = {.str = str};
+    const TokenIndex *res = bsearch(&tok, sorted_vocab, vocab_size, sizeof(TokenIndex), compare_tokens);
+    return res != NULL ? res->id : -1;
+}
+
+int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, int *n_tokens)
+{
+    if (text == NULL) {
+        return -1;
+    }
+    if (t->sorted_vocab == NULL) {
+        t->sorted_vocab = malloc(t->vocab_size * sizeof(TokenIndex));
+        if (!t->sorted_vocab) {
+            return -1;
+        }
+        for (int i = 0; i < t->vocab_size; i++) {
+            t->sorted_vocab[i].str = t->vocab[i];
+            t->sorted_vocab[i].id = i;
+        }
+        qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
+    }
+
+    // *2 for concat, +1 for null terminator, +2 for UTF-8 when max_token_length is 1
+    char *str_buffer = malloc(t->max_token_length * 2 + 1 + 2);
+    if (!str_buffer) {
+        return -1;
+    }
+    size_t str_len = 0;
+    *n_tokens = 0;
+
+    if (bos) {
+        tokens[(*n_tokens)++] = 1;
+    }
+    // add_dummy_prefix is true by default
+    if (text[0] != '\0') {
+        tokens[(*n_tokens)++] = str_lookup(" ", t->sorted_vocab, t->vocab_size);
+    }
+
+    for (const char *c = text; *c != '\0'; c++) {
+        // reset the buffer unless this is a UTF-8 continuation byte
+        if ((*c & 0xC0) != 0x80) {
+            str_len = 0;
+        }
+        str_buffer[str_len++] = *c;
+        str_buffer[str_len] = '\0';
+        if ((*(c + 1) & 0xC0) == 0x80 && str_len < 4) {
+            continue;
+        }
+        int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+        if (id != -1) {
+            tokens[(*n_tokens)++] = id;
+        } else {
+            // byte fallback: the first 3 vocab entries are <unk>, <s>, </s>
+            for (size_t i = 0; i < str_len; i++) {
+                tokens[(*n_tokens)++] = (unsigned char)str_buffer[i] + 3;
+            }
+        }
+        str_len = 0;
+    }
+
+    // merge the best scoring consecutive pair until no merge is possible
+    while (1) {
+        float best_score = -1e10f;
+        int best_id = -1;
+        int best_idx = -1;
+        for (int i = 0; i < (*n_tokens - 1); i++) {
+            sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
+            int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+            if (id != -1 && t->vocab_scores[id] > best_score) {
+                best_score = t->vocab_scores[id];
+                best_id = id;
+                best_idx = i;
+            }
+        }
+        if (best_idx == -1) {
+            break;
+        }
+        tokens[best_idx] = best_id;
+        for (int i = best_idx + 1; i < (*n_tokens - 1); i++) {
+            tokens[i] = tokens[i + 1];
+        }
+        (*n_tokens)--;
+    }
+
+    if (eos) {
+        tokens[(*n_tokens)++] = 2;
+    }
+    free(str_buffer);
+    return 0;
+}
+
+// ----------------------------------------------------------------------------
+// Sampling
+
+int sample_argmax(const float *probabilities, int n)
+{
+    int max_i = 0;
+    float max_p = probabilities[0];
+    for (int i = 1; i < n; i++) {
+        if (probabilities[i] > max_p) {
+            max_i = i;
+            max_p = probabilities[i];
+        }
+    }
+    return max_i;
+}
