@@ -4,7 +4,7 @@
 # ///
 """Train a tiny Llama-style model on Spanish TinyStories for esp32-llm.
 
-Meant to run on a remote GPU (Hugging Face Jobs), not on the Mac.
+Meant to run on a remote GPU (Hugging Face Jobs or Colab), not on the Mac.
 
   bench   time data prep and training for each config, check the export
   train   prepare the data, train one config and export it (resumable)
@@ -15,6 +15,7 @@ tokenizer.py), so the firmware and tools/pack_model.py read the result as is.
 import argparse
 import math
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import sentencepiece as spm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 
 DATASET = "igorshilov/tinystories_spanish"
 TRAIN_SHARDS = [f"data/train-0000{i}-of-00008.parquet" for i in range(8)]
@@ -418,9 +419,13 @@ def prepare_data(data_dir, tok_stories):
 
     first = load_stories(TRAIN_SHARDS[0])
     t0 = time.time()
-    sp = train_tokenizer(first[:tok_stories], prefix, VOCAB_SIZE)
+    if os.path.exists(prefix + ".model"):  # resuming: the checkpoint only fits the tokenizer it was trained with
+        sp = spm.SentencePieceProcessor(model_file=prefix + ".model")
+        log("reusing tokenizer", prefix + ".model")
+    else:
+        sp = train_tokenizer(first[:tok_stories], prefix, VOCAB_SIZE)
+        log(f"tokenizer trained on {tok_stories} stories in {time.time() - t0:.0f}s")
     export_tokenizer(sp, os.path.join(data_dir, "tok.bin"))
-    log(f"tokenizer trained on {tok_stories} stories in {time.time() - t0:.0f}s")
 
     tmp = train_bin + ".tmp"
     n_tokens = 0
@@ -475,9 +480,39 @@ def lr_at(step, max_steps, lr, warmup, min_ratio=0.1):
     return lr * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
+def hub_restore(repo, data_dir, out_dir):
+    """Fetch the checkpoint and tokenizer of an earlier, interrupted job (ephemeral machines keep nothing)."""
+    api = HfApi()
+    api.create_repo(repo, private=True, exist_ok=True)
+    files = set(api.list_repo_files(repo))
+    if "ckpt.pt" not in files:
+        return
+    os.makedirs(data_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    for name, dst in (("ckpt.pt", out_dir), ("tok.model", data_dir), ("tok.vocab", data_dir)):
+        if name in files:
+            shutil.copy(hf_hub_download(repo, name), os.path.join(dst, name))
+    log("restored checkpoint and tokenizer from", repo)
+
+
+def hub_save(repo, data_dir, out_dir):
+    """Upload the checkpoint, the export and the tokenizer; runs in the background so training goes on."""
+    api = HfApi()
+    files = [(os.path.join(out_dir, n), n) for n in ("ckpt.pt", "model.bin")]
+    files += [(os.path.join(data_dir, n), n) for n in ("tok.model", "tok.vocab", "tok.bin")]
+    ops = []
+    for path, name in files:
+        if os.path.exists(path):
+            with open(path, "rb") as f:  # snapshot now: the next eval replaces the file while uploading
+                ops.append(CommitOperationAdd(path_in_repo=name, path_or_fileobj=f.read()))
+    return api.create_commit(repo, ops, commit_message="checkpoint", run_as_future=True)
+
+
 def cmd_train(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     log("device:", torch.cuda.get_device_name() if device == "cuda" else f"cpu x{os.cpu_count()}")
+    if args.hub_repo:
+        hub_restore(args.hub_repo, args.data, args.out)
     sp = prepare_data(args.data, args.tok_stories)
     train = np.memmap(os.path.join(args.data, "train.bin"), dtype=np.uint16, mode="r")
     val = np.memmap(os.path.join(args.data, "val.bin"), dtype=np.uint16, mode="r")
@@ -507,6 +542,7 @@ def cmd_train(args):
         f"({args.epochs} epoch over {len(train) / 1e6:.0f}M tokens)")
 
     t0, t_last = time.time(), time.time()
+    upload = None
     while step < max_steps:
         lr = lr_at(step, max_steps, args.lr, args.warmup)
         for g in opt.param_groups:
@@ -536,9 +572,21 @@ def cmd_train(args):
             os.replace(ckpt_path + ".tmp", ckpt_path)
             export_llama2c(model, os.path.join(args.out, "model.bin"))
             log(f"eval step {step}: val loss {vl:.3f} (best {best_val:.3f}), checkpoint + export saved")
+            if args.hub_repo:
+                if upload is not None and upload.done() and upload.exception() is not None:
+                    log("hub upload failed:", repr(upload.exception()))
+                if upload is not None and not upload.done():
+                    log("previous hub upload still running, skipping this one")
+                else:
+                    upload = hub_save(args.hub_repo, args.data, args.out)
             log("sample (greedy):", generate(model, sp, "Había una vez", 120, 0.0, device).replace("\n", " "))
             log("sample (t=0.8):", generate(model, sp, "Había una vez", 120, 0.8, device).replace("\n", " "))
 
+    if args.hub_repo:  # the last eval may have skipped its upload while an earlier one ran
+        if upload is not None:
+            upload.result()
+        hub_save(args.hub_repo, args.data, args.out).result()
+        log("final outputs uploaded to", args.hub_repo)
     log(f"done in {(time.time() - t0) / 3600:.2f} h; outputs in {args.out}: model.bin, ckpt.pt; tokenizer in {args.data}/tok.bin")
 
 
@@ -561,6 +609,7 @@ def main():
     t.add_argument("--warmup", type=int, default=1000)
     t.add_argument("--eval-every", type=int, default=1000)
     t.add_argument("--tok-stories", type=int, default=200_000)
+    t.add_argument("--hub-repo", help="model repo to back up the checkpoint to and resume from (for ephemeral machines)")
     args = ap.parse_args()
     if args.cmd == "bench":
         cmd_bench(args)
