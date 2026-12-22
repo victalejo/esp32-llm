@@ -22,6 +22,7 @@ tools/pycheck's job, later.
 """
 import argparse
 import json
+import multiprocessing
 import re
 import sys
 from collections import Counter
@@ -74,32 +75,28 @@ def fits(prompt, code, tests):
     return len(prompt) <= MAX_PROMPT and len(code) <= MAX_CODE and len(tests) >= MIN_TESTS
 
 
-def fetch_acecode(limit):
-    n = 0
-    for name in parquet_files(ACECODE):
-        table = pq.read_table(hf_hub_download(ACECODE, name, repo_type="dataset"),
-                              columns=["id", "question", "test_cases", "inferences"])
-        for row in table.to_pylist():
-            stats["scanned"] += 1
-            best = None
-            for inf in row["inferences"]:
-                if inf["model_name"] not in ACECODE_MODELS or inf["pass_rate"] < 1:
-                    continue
-                got = normalize(inf["completion"], row["test_cases"])
-                if got and (best is None or len(got[0]) < len(best[0][0])):
-                    best = got, inf["model_name"]
-            if best is None:
+def acecode_shard(name):
+    """The problems kept from one of AceCode's parquet files, and how many rows it had."""
+    table = pq.read_table(hf_hub_download(ACECODE, name, repo_type="dataset"),
+                          columns=["id", "question", "test_cases", "inferences"])
+    kept = []
+    for row in table.to_pylist():
+        best = None
+        for inf in row["inferences"]:
+            if inf["model_name"] not in ACECODE_MODELS or inf["pass_rate"] < 1:
                 continue
-            (code, tests, _), model = best
-            prompt = row["question"].strip()
-            tests = tests[:MAX_TESTS]
-            if not fits(prompt, code, tests):
-                continue
-            yield {"id": f"acecode/{row['id']}", "source": "acecode", "license": "MIT", "split": "train",
-                   "prompt_en": prompt, "code": code, "tests": tests, "setup": "", "solution_by": model}
-            n += 1
-            if limit and n >= limit:
-                return
+            got = normalize(inf["completion"], row["test_cases"])
+            if got and (best is None or len(got[0]) < len(best[0][0])):
+                best = got, inf["model_name"]
+        if best is None:
+            continue
+        (code, tests, _), model = best
+        prompt = row["question"].strip()
+        tests = tests[:MAX_TESTS]
+        if fits(prompt, code, tests):
+            kept.append({"id": f"acecode/{row['id']}", "source": "acecode", "license": "MIT", "split": "train",
+                         "prompt_en": prompt, "code": code, "tests": tests, "setup": "", "solution_by": model})
+    return kept, table.num_rows
 
 
 CODE_BLOCK = re.compile(r"```(?:python|py)?\n(.*?)```", re.DOTALL)
@@ -117,26 +114,38 @@ def oci_task(text):
     return "\n\n".join(kept)
 
 
-def fetch_oci(limit):
-    n = 0
-    for name in parquet_files(OCI):
-        table = pq.read_table(hf_hub_download(OCI, name, repo_type="dataset"),
-                              columns=["id", "input", "output", "unit_tests", "average_test_score"])
-        stats["scanned"] += table.num_rows
-        table = table.filter(pc.equal(table["average_test_score"], 1.0))
-        for row in table.to_pylist():
-            block = CODE_BLOCK.search(row["output"])
-            prompt = oci_task(row["input"])
-            if not block or not prompt:
-                continue
-            got = normalize(block.group(1), json.loads(row["unit_tests"]))
-            if got is None or not fits(prompt, got[0], got[1][:MAX_TESTS]):
-                continue
-            yield {"id": f"oci/{row['id']}", "source": "oci", "license": "CC-BY-4.0", "split": "train",
-                   "prompt_en": prompt, "code": got[0], "tests": got[1][:MAX_TESTS], "setup": ""}
-            n += 1
-            if limit and n >= limit:
-                return
+def oci_shard(name):
+    """The problems kept from one of OpenCodeInstruct's parquet files, and how many rows it had."""
+    table = pq.read_table(hf_hub_download(OCI, name, repo_type="dataset"),
+                          columns=["id", "input", "output", "unit_tests", "average_test_score"])
+    scanned = table.num_rows
+    table = table.filter(pc.equal(table["average_test_score"], 1.0))
+    kept = []
+    for row in table.to_pylist():
+        block = CODE_BLOCK.search(row["output"])
+        prompt = oci_task(row["input"])
+        if not block or not prompt:
+            continue
+        got = normalize(block.group(1), json.loads(row["unit_tests"]))
+        if got is None:
+            continue
+        code, tests = got[0], got[1][:MAX_TESTS]
+        if fits(prompt, code, tests):
+            kept.append({"id": f"oci/{row['id']}", "source": "oci", "license": "CC-BY-4.0", "split": "train",
+                         "prompt_en": prompt, "code": code, "tests": tests, "setup": ""})
+    return kept, scanned
+
+
+def fetch_filtered(repo, shard, limit, jobs):
+    """Run shard() over the repo's parquet files, in `jobs` processes, in order."""
+    names = parquet_files(repo)
+    if limit:
+        names = names[:1]
+    with multiprocessing.Pool(jobs) as pool:
+        for i, (kept, scanned) in enumerate(pool.imap(shard, names), 1):
+            stats["scanned"] += scanned
+            print(f"{repo}: {i}/{len(names)} files, {stats['scanned']} rows", file=sys.stderr, flush=True)
+            yield from kept[:limit] if limit else kept
 
 
 def main():
@@ -147,13 +156,15 @@ def main():
         p = sub.add_parser(cmd, help=text)
         p.add_argument("-o", "--output", required=True)
         if cmd != "mbpp":
-            p.add_argument("--limit", type=int, default=0, help="stop after this many problems (for a quick look)")
+            p.add_argument("--limit", type=int, default=0, help="first file only, at most this many problems")
+            p.add_argument("--jobs", type=int, default=1, help="files processed at once")
     args = ap.parse_args()
 
     if args.cmd == "mbpp":
         rows = fetch_mbpp()
     else:
-        rows = {"acecode": fetch_acecode, "oci": fetch_oci}[args.cmd](args.limit)
+        repo, shard = {"acecode": (ACECODE, acecode_shard), "oci": (OCI, oci_shard)}[args.cmd]
+        rows = fetch_filtered(repo, shard, args.limit, args.jobs)
     n = 0
     with open(args.output, "w", encoding="utf-8") as f:
         for row in rows:
