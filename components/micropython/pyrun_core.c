@@ -87,7 +87,7 @@ static pyrun_result_t classify(mp_obj_t exc)
     return PYRUN_ERROR;
 }
 
-void pyrun_core_run(const char *source, uint8_t *heap, size_t heap_bytes, size_t stack_limit,
+void pyrun_core_run(const char *source, const pyrun_area_t *heap, int n_heap, size_t stack_limit,
                     unsigned int max_steps, pyrun_report_t *r)
 {
     volatile int stack_top; // this frame is the bottom of everything MicroPython uses
@@ -95,7 +95,10 @@ void pyrun_core_run(const char *source, uint8_t *heap, size_t heap_bytes, size_t
     MP_STATE_THREAD(nlr_top) = NULL; // a deleted predecessor may have left it pointing at its stack
     mp_stack_set_top((void *)&stack_top);
     mp_stack_set_limit(stack_limit);
-    gc_init(heap, heap + heap_bytes);
+    gc_init(heap[0].ptr, (uint8_t *)heap[0].ptr + heap[0].bytes);
+    for (int i = 1; i < n_heap; i++) {
+        gc_add(heap[i].ptr, (uint8_t *)heap[i].ptr + heap[i].bytes);
+    }
     mp_init();
     MP_STATE_VM(vm_abort) = false;
     pyrun_steps_left = max_steps;

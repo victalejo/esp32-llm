@@ -13,6 +13,8 @@
 // spilled by gc_collect() in pyrun.c
 #define MICROPY_NLR_SETJMP (1)
 #define MICROPY_ENABLE_GC (1)
+// the heap is lent in pieces: the model's idle buffers (see pyrun_init())
+#define MICROPY_GC_SPLIT_HEAP (1)
 
 #define MICROPY_LONGINT_IMPL (MICROPY_LONGINT_IMPL_MPZ)
 #define MICROPY_FLOAT_IMPL (MICROPY_FLOAT_IMPL_DOUBLE)

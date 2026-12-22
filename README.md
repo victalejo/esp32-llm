@@ -48,10 +48,14 @@ Primer paso hacia un modelo que escriba código: el firmware incluye MicroPython
 ejecutar en la propia placa una función generada junto con sus `assert`. Cada ejecución arranca un
 intérprete nuevo y tiene límites: 100 000 pasos (saltos hacia atrás y retornos; el corte no se puede
 atrapar con `try`), 16 KB de heap, pila de C con chequeo (unos 25 niveles de recursión) y 500 ms de reloj.
-Si el código se queda dentro de una función de C, como `sum(range(10**9))`, la tarea del intérprete se
-borra y se crea otra. Al arrancar, la placa corre una prueba de casos buenos y hostiles y la imprime por serie.
+Cada ejecución corre en una tarea propia que se borra al terminar, también a mitad de camino si el código se
+queda dentro de una función de C, como `sum(range(10**9))`. Al arrancar, la placa corre una prueba de casos
+buenos y hostiles y la imprime por serie.
 
-Cuesta 140 KB de flash y unos 27 KB de RAM, y una verificación típica tarda 2-6 ms. La página también
+Cuesta 140 KB de flash y casi nada de RAM: el heap y la pila del intérprete (26 KB) se los presta el modelo.
+Entre una generación y otra, el KV cache, los logits y las puntuaciones de atención no guardan nada, porque
+cada secuencia los reescribe desde la posición 0 antes de leerlos, y las verificaciones solo corren en ese
+intervalo. Una verificación típica tarda 2-6 ms. La página también
 acepta `POST /check` con un programa (hasta 4 KB) y responde una línea: resultado (`pass`, `fail`,
 `error`, `steps`, `timeout`, `nomem`), pasos, heap, microsegundos y mensaje.
 

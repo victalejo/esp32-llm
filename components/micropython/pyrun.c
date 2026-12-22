@@ -1,11 +1,13 @@
 // MicroPython embedded as a checker on the board: see include/pyrun.h. The
 // interpreter part is in pyrun_core.c, shared with tools/pycheck.
 //
-// The interpreter runs in its own task so a run can always be stopped:
+// Each run gets a task of its own, deleted when the run ends, so its stack is
+// only in use inside pyrun() and can be lent memory like the heap. The task
+// also lets a run always be stopped:
 //  - the step budget (MICROPY_VM_HOOK_LOOP in mpconfigport.h) and the
 //    wall-clock limit both set vm_abort, which unwinds past try/except;
 //  - code stuck inside a C built-in (sum(range(10**9))) never reaches the VM's
-//    check, so after a grace period the task is deleted and started again.
+//    check, so after a grace period the task is deleted mid-run.
 // The task holds no locks while it runs Python (all its memory is the GC heap
 // below, output goes to a buffer), and every run starts with a fresh
 // interpreter, so deleting it mid-run leaves nothing behind.
@@ -15,7 +17,6 @@
 #include <string.h>
 
 #include "esp_cpu.h"
-#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -27,9 +28,11 @@
 #include "py/runtime.h"
 #include "pyrun_core.h"
 
-static uint8_t *s_heap;
-static size_t s_heap_bytes, s_stack_bytes;
-static TaskHandle_t s_worker;
+static pyrun_area_t s_heap[PYRUN_MAX_HEAP_AREAS];
+static int s_n_heap;
+static StackType_t *s_stack;
+static size_t s_stack_bytes;
+static StaticTask_t s_task;
 static SemaphoreHandle_t s_done;
 static BaseType_t s_core;
 static UBaseType_t s_priority;
@@ -75,67 +78,66 @@ void nlr_jump_fail(void *val)
 static void worker_task(void *arg)
 {
     (void)arg;
+    // room below the limit for this task's own frames and for C calls made
+    // between two of MicroPython's checks
+    pyrun_core_run(s_source, s_heap, s_n_heap, s_stack_bytes - 2048, s_max_steps, &s_report);
+    xSemaphoreGive(s_done);
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        // room below the limit for this task's own frames and for C calls
-        // made between two of MicroPython's checks
-        pyrun_core_run(s_source, s_heap, s_heap_bytes, s_stack_bytes - 2048, s_max_steps, &s_report);
-        xSemaphoreGive(s_done);
+        vTaskSuspend(NULL); // deleted by pyrun()
     }
 }
 
-static int start_worker(void)
+int pyrun_init(const pyrun_area_t *heap, int n_heap, void *stack, size_t stack_bytes)
 {
-    if (xTaskCreatePinnedToCore(worker_task, "pyrun", s_stack_bytes, NULL, s_priority, &s_worker, s_core) != pdPASS) {
-        s_worker = NULL;
+    // FreeRTOS keeps the top of the stack 16-byte aligned; align the bottom too
+    uintptr_t bottom = ((uintptr_t)stack + 15) & ~(uintptr_t)15;
+    size_t skip = bottom - (uintptr_t)stack;
+    if (n_heap < 1 || n_heap > PYRUN_MAX_HEAP_AREAS || stack == NULL || stack_bytes < skip + 4096) {
         return -1;
     }
-    return 0;
-}
-
-int pyrun_init(size_t heap_bytes, size_t stack_bytes)
-{
-    s_heap = heap_caps_malloc(heap_bytes, MALLOC_CAP_8BIT);
     s_done = xSemaphoreCreateBinary();
-    if (s_heap == NULL || s_done == NULL) {
+    if (s_done == NULL) {
         return -1;
     }
-    s_heap_bytes = heap_bytes;
-    s_stack_bytes = stack_bytes;
+    memcpy(s_heap, heap, n_heap * sizeof(*heap));
+    s_n_heap = n_heap;
+    s_stack = (StackType_t *)bottom;
+    s_stack_bytes = (stack_bytes - skip) & ~(size_t)15;
     // Same core and priority as the caller: while a run goes past its time
     // limit, time slicing hands the core back to pyrun() at the next tick, and
-    // a task that is not running on another core is deleted at once.
+    // the task is never running when pyrun() deletes it, so FreeRTOS lets go
+    // of its stack at once.
     s_core = xPortGetCoreID();
     s_priority = uxTaskPriorityGet(NULL);
-    return start_worker();
+    return 0;
 }
 
 pyrun_result_t pyrun(const char *source, unsigned int max_steps, int timeout_ms, pyrun_report_t *report)
 {
     memset(&s_report, 0, sizeof(s_report));
-    if (s_worker == NULL && (s_heap == NULL || start_worker() != 0)) {
+    s_source = source;
+    s_max_steps = max_steps;
+    int64_t start = esp_timer_get_time();
+    TaskHandle_t worker = s_stack == NULL ? NULL
+                          : xTaskCreateStaticPinnedToCore(worker_task, "pyrun", s_stack_bytes, NULL, s_priority,
+                                                          s_stack, &s_task, s_core);
+    if (worker == NULL) {
         s_report.result = PYRUN_ERROR;
-        strcpy(s_report.message, "interpreter task not running");
+        strcpy(s_report.message, "cannot start the interpreter task");
     } else {
-        s_source = source;
-        s_max_steps = max_steps;
-        int64_t start = esp_timer_get_time();
-        xTaskNotifyGive(s_worker);
         if (xSemaphoreTake(s_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
             // stop it where the VM checks: at its next backward jump
             mp_sched_vm_abort();
             if (xSemaphoreTake(s_done, pdMS_TO_TICKS(50)) != pdTRUE) {
-                // inside a C built-in: delete the task, start a fresh one
-                vTaskDelete(s_worker);
-                s_worker = NULL;
-                xSemaphoreTake(s_done, 0); // in case it finished just before
+                // inside a C built-in: deleted below, mid-run
                 memset(&s_report, 0, sizeof(s_report));
-                start_worker(); // retried by the next call if this fails
             }
             s_report.result = PYRUN_TIMEOUT;
         }
         s_report.time_us = esp_timer_get_time() - start;
-        s_report.stack_free = s_worker != NULL ? uxTaskGetStackHighWaterMark(s_worker) : 0;
+        s_report.stack_free = uxTaskGetStackHighWaterMark(worker);
+        vTaskDelete(worker);
+        xSemaphoreTake(s_done, 0); // in case it finished just before
     }
     if (report != NULL) {
         *report = s_report;

@@ -2,6 +2,7 @@
 // Ported from llama2.c by Andrej Karpathy (MIT, see LICENSE.llama2c).
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -92,6 +93,13 @@ int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat f
                       int kv_int8);
 void free_transformer(Transformer *t);
 float *forward(Transformer *t, int token, int pos);
+// Nothing in the run state outlives a sequence: forward() at position pos
+// writes the KV cache there before it reads positions 0..pos, and rewrites
+// its scratch rows every call. Lists the large buffers (KV cache blocks,
+// attention scores, logits) so they can be lent out while no sequence runs,
+// i.e. until the next forward() at position 0. Fills up to max entries;
+// returns how many.
+int transformer_idle_buffers(const Transformer *t, void **ptrs, size_t *bytes, int max);
 
 // data points to a llama2.c tokenizer .bin image. Returns 0 on success.
 // data must be 4-byte aligned. Returns 0 on success.

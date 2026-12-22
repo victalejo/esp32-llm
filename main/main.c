@@ -5,6 +5,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -22,9 +23,11 @@ static const char *TAG = "llm";
 // what runs out of RAM first; cap the context length here.
 #define MAX_SEQ_LEN 256
 #define KV_INT8 1
-// MicroPython, to check generated code: heap and stack of its task, limits per run
+// MicroPython, to check generated code: heap and stack of its task (lent by
+// the model, see init_checker()), limits per run
 #define PY_HEAP_BYTES (16 * 1024)
 #define PY_STACK_BYTES (10 * 1024)
+#define PY_MIN_AREA 1024
 #define PY_MAX_STEPS 100000
 #define PY_TIMEOUT_MS 500
 // boot demo, greedy so it can be compared with test/run_host_test.sh
@@ -140,6 +143,75 @@ static int emit_web(void *ctx, const char *piece)
     return web_send(ctx, piece, strlen(piece));
 }
 
+// Checks run only between two sequences, when the run state holds nothing
+// (see transformer_idle_buffers()), so the checker's stack and heap are lent
+// from those buffers instead of taking RAM of their own. Only buffers in
+// byte-addressable internal RAM will do: not the KV cache blocks in IRAM.
+// The stack takes the smallest buffer that holds it, the heap the largest of
+// the rest; whatever they leave short is allocated.
+static int init_checker(void)
+{
+    void *ptrs[64];
+    size_t bytes[64];
+    int n = transformer_idle_buffers(&transformer, ptrs, bytes, sizeof(ptrs) / sizeof(ptrs[0]));
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (esp_ptr_internal(ptrs[i]) && esp_ptr_byte_accessible(ptrs[i]) && bytes[i] >= PY_MIN_AREA) {
+            ptrs[m] = ptrs[i];
+            bytes[m] = bytes[i];
+            m++;
+        }
+    }
+    for (int i = 1; i < m; i++) { // largest first
+        for (int j = i; j > 0 && bytes[j] > bytes[j - 1]; j--) {
+            void *p = ptrs[j];
+            size_t b = bytes[j];
+            ptrs[j] = ptrs[j - 1];
+            bytes[j] = bytes[j - 1];
+            ptrs[j - 1] = p;
+            bytes[j - 1] = b;
+        }
+    }
+    size_t stack_bytes = PY_STACK_BYTES + 15; // pyrun_init() aligns the bottom to 16 bytes
+    void *stack = NULL;
+    int stack_from = -1;
+    for (int i = m - 1; i >= 0 && stack == NULL; i--) {
+        if (bytes[i] >= stack_bytes) {
+            stack = ptrs[i];
+            stack_from = i;
+        }
+    }
+    size_t lent = stack != NULL ? stack_bytes : 0;
+    if (stack == NULL) {
+        stack = heap_caps_malloc(stack_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    pyrun_area_t heap[PYRUN_MAX_HEAP_AREAS];
+    int n_heap = 0;
+    size_t left = PY_HEAP_BYTES;
+    for (int i = 0; i < m && left >= PY_MIN_AREA && n_heap < PYRUN_MAX_HEAP_AREAS - 1; i++) {
+        if (i != stack_from) {
+            size_t take = bytes[i] < left ? bytes[i] : left;
+            heap[n_heap++] = (pyrun_area_t){ptrs[i], take};
+            left -= take;
+            lent += take;
+        }
+    }
+    if (left >= PY_MIN_AREA) {
+        heap[n_heap] = (pyrun_area_t){heap_caps_malloc(left, MALLOC_CAP_8BIT), left};
+        if (heap[n_heap].ptr == NULL) {
+            return -1;
+        }
+        n_heap++;
+    }
+    if (stack == NULL || pyrun_init(heap, n_heap, stack, stack_bytes) != 0) {
+        return -1;
+    }
+    ESP_LOGI(TAG, "python checker: heap of %u bytes in %d areas, %u-byte stack; %u bytes lent by the model",
+             (unsigned)(PY_HEAP_BYTES - (left < PY_MIN_AREA ? left : 0)), n_heap, (unsigned)PY_STACK_BYTES,
+             (unsigned)lent);
+    return 0;
+}
+
 // Checks the checker (see pyrun_selftest.h) with the model loaded and Wi-Fi up.
 static void pyrun_selftest(void)
 {
@@ -211,7 +283,7 @@ void app_main(void)
         ESP_LOGE(TAG, "out of memory for run state");
         return;
     }
-    if (pyrun_init(PY_HEAP_BYTES, PY_STACK_BYTES) != 0) {
+    if (init_checker() != 0) {
         ESP_LOGE(TAG, "out of memory for the Python checker");
         return;
     }

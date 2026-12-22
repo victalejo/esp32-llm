@@ -10,7 +10,8 @@
 // more lenient than the board, and what it refuses the board would refuse
 // too. Measured with the same programs on both (2026-12-22):
 //  - heap: objects take up to twice the room with 64-bit pointers (but
-//    big integers less: 32-bit digits instead of 16), so twice the board's;
+//    big integers less: 32-bit digits instead of 16), so twice the board's,
+//    in one piece (the board's may come in several, which is only stricter);
 //  - C stack per level of recursion: 1.57-1.89 times the board's, depending
 //    on how the recursion goes (plain calls, methods, comprehensions,
 //    sorted(key=...)), so the board's 8192-byte limit times 1.89, plus margin;
@@ -86,7 +87,8 @@ static void check(const char *source, pyrun_report_t *r)
         setitimer(ITIMER_VIRTUAL, &limit, NULL);
         pyrun_report_t rep;
         int64_t run_start = now_us();
-        pyrun_core_run(source, heap, sizeof(heap), STACK_LIMIT, MAX_STEPS, &rep);
+        pyrun_area_t area = {heap, sizeof(heap)};
+        pyrun_core_run(source, &area, 1, STACK_LIMIT, MAX_STEPS, &rep);
         rep.time_us = now_us() - run_start; // like the board: the run, not the fork
         _exit(write(fds[1], &rep, sizeof(rep)) == sizeof(rep) ? 0 : 1);
     }

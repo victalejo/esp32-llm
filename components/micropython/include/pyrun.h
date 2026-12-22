@@ -19,14 +19,25 @@ typedef struct {
     pyrun_result_t result;
     unsigned int steps;       // steps used
     size_t heap_used;         // interpreter heap in use at the end (garbage included)
-    size_t stack_free;        // least free stack of the interpreter's task so far
+    size_t stack_free;        // least free stack of the interpreter's task during the run
     int64_t time_us;          // wall-clock time of the run, interpreter setup included
     char message[96];         // the exception, if any
 } pyrun_report_t;
 
-// Reserves the interpreter's heap and starts its task on the calling core, at
-// the caller's priority. Call once. Returns 0 on success.
-int pyrun_init(size_t heap_bytes, size_t stack_bytes);
+typedef struct {
+    void *ptr;
+    size_t bytes;
+} pyrun_area_t;
+
+#define PYRUN_MAX_HEAP_AREAS 8
+
+// Takes the memory for the interpreter: its heap, in up to
+// PYRUN_MAX_HEAP_AREAS areas, and the stack of its task, which must be
+// byte-addressable internal RAM. Both are only touched inside pyrun(), so they
+// can be lent by something idle in between, such as the model's KV cache;
+// their contents are lost. The task runs on the calling core, at the caller's
+// priority. Call once. Returns 0 on success.
+int pyrun_init(const pyrun_area_t *heap, int n_heap, void *stack, size_t stack_bytes);
 
 // Compiles and runs source. Blocks until it ends or timeout_ms passes; one
 // caller at a time. max_steps 0 means no step budget.

@@ -270,6 +270,40 @@ void free_transformer(Transformer *t)
     free_run_state(&t->state);
 }
 
+static int add_buffer(void **ptrs, size_t *bytes, int n, int max, void *ptr, size_t size)
+{
+    if (n < max && ptr != NULL) {
+        ptrs[n] = ptr;
+        bytes[n] = size;
+        n++;
+    }
+    return n;
+}
+
+// sizes as allocated in malloc_run_state()
+int transformer_idle_buffers(const Transformer *t, void **ptrs, size_t *bytes, int max)
+{
+    const Config *p = &t->config;
+    const RunState *s = &t->state;
+    size_t kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int n = 0;
+    n = add_buffer(ptrs, bytes, n, max, s->att, (size_t)2 * p->seq_len * sizeof(float));
+    n = add_buffer(ptrs, bytes, n, max, s->logits, (size_t)p->vocab_size * sizeof(float));
+    if (s->kv_int8) {
+        for (int l = 0; l < p->n_layers; l++) {
+            n = add_buffer(ptrs, bytes, n, max, s->key_q[l], (size_t)p->seq_len * kv_dim);
+            n = add_buffer(ptrs, bytes, n, max, s->value_q[l], (size_t)p->seq_len * kv_dim);
+            n = add_buffer(ptrs, bytes, n, max, s->key_s[l], (size_t)p->seq_len * p->n_kv_heads * sizeof(float));
+            n = add_buffer(ptrs, bytes, n, max, s->value_s[l], (size_t)p->seq_len * p->n_kv_heads * sizeof(float));
+        }
+    } else {
+        size_t cache = (size_t)p->n_layers * p->seq_len * kv_dim * sizeof(float);
+        n = add_buffer(ptrs, bytes, n, max, s->key_cache, cache);
+        n = add_buffer(ptrs, bytes, n, max, s->value_cache, cache);
+    }
+    return n;
+}
+
 static void rmsnorm(float *o, const float *x, const float *weight, int size)
 {
     float ss = 0.0f;
