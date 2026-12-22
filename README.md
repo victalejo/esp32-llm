@@ -1,7 +1,8 @@
 # esp32-llm
 
 Un modelo de lenguaje pequeño ejecutándose completamente dentro de un ESP32 clásico
-(ESP32-D0WD-V3, 520 KB de SRAM, 4 MB de flash), sin Wi-Fi ni nube.
+(ESP32-D0WD-V3, 520 KB de SRAM, 4 MB de flash), sin nube: la propia placa sirve una página web para
+escribir cuentos desde el navegador.
 
 ## Hoja de ruta
 
@@ -25,6 +26,21 @@ DTYPE=q4 tools/flash_model.sh model.bin tok.bin
 La versión int8, [`victalejocj/esp32-llm-es`](https://huggingface.co/victalejocj/esp32-llm-es), es algo mejor
 (pérdida 1,406 frente a 1,447) y más lenta: unos 9 tokens/s (medido antes de las optimizaciones de int4 y `expf`), con
 `tools/flash_model.sh` (q8 por defecto).
+
+## Interfaz web
+
+La placa se une a tu red Wi-Fi y sirve una página en `http://esp32-llm.local/` (o en la IP que imprime por
+serie al conectarse): escribes el comienzo del cuento, eliges longitud y temperatura, y el texto aparece
+token a token.
+
+Las credenciales se leen del entorno al configurar el proyecto y solo quedan en `build/`, fuera de git:
+
+```sh
+WIFI_SSID='mi-red' WIFI_PASSWORD='mi-clave' idf.py reconfigure build flash
+```
+
+Sin `WIFI_SSID` el firmware no arranca el Wi-Fi y solo genera el cuento de ejemplo por serie. La página no
+tiene contraseña: cualquiera en tu red puede usarla, y la placa atiende un cuento a la vez.
 
 ## Estructura
 

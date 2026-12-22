@@ -6,11 +6,13 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 
 #include "llama2.h"
 #include "model_image.h"
 #include "parallel.h"
+#include "web.h"
 
 static const char *TAG = "llm";
 
@@ -18,8 +20,12 @@ static const char *TAG = "llm";
 // what runs out of RAM first; cap the context length here.
 #define MAX_SEQ_LEN 256
 #define KV_INT8 1
+// boot demo, greedy so it can be compared with test/run_host_test.sh
 #define GEN_STEPS 120
 #define PROMPT "Había una vez"
+
+static Transformer transformer;
+static Tokenizer tokenizer;
 
 static const void *map_model_image(const esp_partition_t *part, const model_image_header_t **out_header)
 {
@@ -51,19 +57,102 @@ static const void *map_model_image(const esp_partition_t *part, const model_imag
     return ptr;
 }
 
-static void print_piece(const char *piece)
+// skip raw bytes that are control codes
+static int printable(const char *piece)
 {
-    // skip raw bytes that are control codes
     if (piece == NULL || piece[0] == '\0') {
-        return;
+        return 0;
     }
     if (piece[1] == '\0') {
         unsigned char byte_val = piece[0];
-        if (!(isprint(byte_val) || isspace(byte_val))) {
-            return;
+        return isprint(byte_val) || isspace(byte_val);
+    }
+    return 1;
+}
+
+// receives each printable piece; returns nonzero to stop
+typedef int (*emit_fn)(void *ctx, const char *piece);
+
+// Runs the prompt and samples up to steps positions (prompt included, as in
+// llama2.c); temperature 0 is greedy. Returns the number of positions run, or
+// -1 if the prompt cannot be encoded; *tok_s gets the speed after the first token.
+static int generate(const char *prompt, int steps, float temperature, emit_fn emit, void *ctx, float *tok_s)
+{
+    const Config *c = &transformer.config;
+    steps = steps < 1 ? 1 : steps > c->seq_len ? c->seq_len : steps;
+    int *prompt_tokens = malloc((strlen(prompt) + 3) * sizeof(int));
+    int num_prompt_tokens = 0;
+    if (prompt_tokens == NULL || encode(&tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens) != 0
+        || num_prompt_tokens < 1) {
+        free(prompt_tokens);
+        return -1;
+    }
+    int64_t start = 0;
+    int token = prompt_tokens[0];
+    int pos = 0;
+    while (pos < steps) {
+        float *logits = forward(&transformer, token, pos);
+        int next;
+        if (pos < num_prompt_tokens - 1) {
+            next = prompt_tokens[pos + 1];
+        } else if (temperature <= 0.0f) {
+            next = sample_argmax(logits, c->vocab_size);
+        } else {
+            // 24 random bits: every float in [0, 1) this can give is exact
+            next = sample_temperature(logits, c->vocab_size, temperature, (esp_random() >> 8) / 16777216.0f);
+        }
+        pos++;
+        if (next == 1) {
+            break;
+        }
+        const char *piece = decode(&tokenizer, token, next);
+        token = next;
+        if (start == 0) {
+            start = esp_timer_get_time();
+        }
+        if (printable(piece) && emit(ctx, piece) != 0) {
+            break;
         }
     }
+    int64_t end = esp_timer_get_time();
+    *tok_s = pos > 1 && end > start ? (pos - 1) / ((end - start) / 1e6f) : 0.0f;
+    free(prompt_tokens);
+    return pos;
+}
+
+static int emit_stdout(void *ctx, const char *piece)
+{
+    (void)ctx;
     fputs(piece, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+static int emit_web(void *ctx, const char *piece)
+{
+    return web_send(ctx, piece, strlen(piece));
+}
+
+static void serve_web(void)
+{
+    QueueHandle_t jobs = xQueueCreate(1, sizeof(web_job_t *));
+    if (jobs == NULL || web_start(jobs) != 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "web up, free heap: %u, largest block: %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    for (;;) {
+        web_job_t *job;
+        xQueueReceive(jobs, &job, portMAX_DELAY);
+        float tok_s;
+        int n = generate(job->prompt, job->steps, job->temperature, emit_web, job, &tok_s);
+        char stats[64];
+        // 0x1e never appears in the text: printable() drops control bytes
+        int len = snprintf(stats, sizeof(stats), "\x1e{\"tokens\":%d,\"tok_s\":%.2f}\n", n, tok_s);
+        web_send(job, stats, len);
+        ESP_LOGI(TAG, "web: %d tokens, %.2f tok/s, temperature %.2f", n, tok_s, job->temperature);
+        web_job_done(job);
+    }
 }
 
 void app_main(void)
@@ -83,8 +172,6 @@ void app_main(void)
         ESP_LOGW(TAG, "no worker on the second core, running single-core");
     }
     size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    static Transformer transformer;
-    static Tokenizer tokenizer;
     if (build_transformer(&transformer, image + header->checkpoint_offset, header->checkpoint_format, MAX_SEQ_LEN,
                           KV_INT8) != 0) {
         ESP_LOGE(TAG, "out of memory for run state");
@@ -92,7 +179,7 @@ void app_main(void)
     }
     const Config *c = &transformer.config;
     if (build_tokenizer(&tokenizer, image + header->tokenizer_offset, c->vocab_size) != 0) {
-        ESP_LOGE(TAG, "out of memory for tokenizer");
+        ESP_LOGE(TAG, "bad tokenizer in model image");
         return;
     }
     ESP_LOGI(TAG, "dim=%d hidden=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d",
@@ -102,38 +189,15 @@ void app_main(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
-    int steps = GEN_STEPS < c->seq_len ? GEN_STEPS : c->seq_len;
-    int *prompt_tokens = malloc((strlen(PROMPT) + 3) * sizeof(int));
-    int num_prompt_tokens = 0;
-    if (prompt_tokens == NULL || encode(&tokenizer, PROMPT, 1, 0, prompt_tokens, &num_prompt_tokens) != 0
-        || num_prompt_tokens < 1) {
+    printf("\n----- BEGIN OUTPUT -----\n");
+    float tok_s;
+    int n = generate(PROMPT, GEN_STEPS, 0.0f, emit_stdout, NULL, &tok_s);
+    printf("\n----- END OUTPUT -----\n");
+    if (n < 0) {
         ESP_LOGE(TAG, "cannot encode prompt");
         return;
     }
+    ESP_LOGI(TAG, "%d tokens, %.2f tok/s", n, tok_s);
 
-    // same loop as llama2.c generate() with greedy sampling (temperature 0)
-    printf("\n----- BEGIN OUTPUT -----\n");
-    int64_t start = 0;
-    int token = prompt_tokens[0];
-    int pos = 0;
-    while (pos < steps) {
-        float *logits = forward(&transformer, token, pos);
-        int next = pos < num_prompt_tokens - 1 ? prompt_tokens[pos + 1] : sample_argmax(logits, c->vocab_size);
-        pos++;
-        if (next == 1) {
-            break;
-        }
-        print_piece(decode(&tokenizer, token, next));
-        fflush(stdout);
-        token = next;
-        if (start == 0) {
-            start = esp_timer_get_time();
-        }
-    }
-    int64_t end = esp_timer_get_time();
-    printf("\n----- END OUTPUT -----\n");
-    if (pos > 1) {
-        ESP_LOGI(TAG, "%d tokens, %.2f tok/s", pos, (pos - 1) / ((end - start) / 1e6));
-    }
-    free(prompt_tokens);
+    serve_web();
 }

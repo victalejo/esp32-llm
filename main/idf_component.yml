@@ -1,0 +1,3 @@
+dependencies:
+  # http://esp32-llm.local/ instead of the IP address
+  espressif/mdns: "^1.16.1"

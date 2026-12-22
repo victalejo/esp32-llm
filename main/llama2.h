@@ -102,3 +102,6 @@ const char *decode(Tokenizer *t, int prev_token, int token);
 int encode(Tokenizer *t, const char *text, int8_t bos, int8_t eos, int *tokens, int *n_tokens);
 
 int sample_argmax(const float *probabilities, int n);
+// Draws from softmax(logits / temperature) with coin uniform in [0, 1).
+// Overwrites logits with the probabilities.
+int sample_temperature(float *logits, int n, float temperature, float coin);

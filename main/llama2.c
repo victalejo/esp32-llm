@@ -97,7 +97,8 @@ static int malloc_run_state(RunState *s, const Config *p, int kv_int8)
         s->value_cache = calloc((size_t)p->n_layers * p->seq_len * kv_dim, sizeof(float));
         kv_ok = s->key_cache && s->value_cache;
     }
-    s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
+    // one row of scores per core: each core runs its heads one after another
+    s->att = calloc((size_t)2 * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
     s->rope = calloc(p->dim / p->n_heads, sizeof(float));
     int max_n = p->dim > p->hidden_dim ? p->dim : p->hidden_dim;
@@ -566,7 +567,8 @@ static void attention_heads(void *ctx, int start, int end)
     float sqrt_head_size = sqrtf(head_size); // once, not per position
     for (int h = start; h < end; h++) {
         const float *q = s->q + h * head_size;
-        float *att = s->att + h * p->seq_len;
+        // parallel_for gives each core one range: the worker's starts after 0
+        float *att = s->att + (start > 0) * p->seq_len;
         int kvh = h / kv_mul;
         for (int t = 0; t <= pos; t++) {
             float score = 0.0f;
@@ -876,4 +878,21 @@ int sample_argmax(const float *probabilities, int n)
         }
     }
     return max_i;
+}
+
+int sample_temperature(float *logits, int n, float temperature, float coin)
+{
+    float inv = 1.0f / temperature;
+    for (int i = 0; i < n; i++) {
+        logits[i] *= inv;
+    }
+    softmax(logits, n);
+    float cdf = 0.0f;
+    for (int i = 0; i < n; i++) {
+        cdf += logits[i];
+        if (coin < cdf) {
+            return i;
+        }
+    }
+    return n - 1; // rounding left the total just under 1
 }
