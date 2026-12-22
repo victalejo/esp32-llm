@@ -14,19 +14,31 @@ typedef struct {
     int seq_len;
 } Config;
 
+typedef enum {
+    CHECKPOINT_F32 = 0, // llama2.c checkpoint, fp32 weights
+    CHECKPOINT_Q8 = 1,  // int8 weights with one fp32 scale per row (tools/pack_model.py)
+} CheckpointFormat;
+
+// A stack of row-major matrices: fp32 (f) or int8 with per-row scales (q, s).
 typedef struct {
-    const float *token_embedding_table; // (vocab_size, dim)
-    const float *rms_att_weight;        // (layer, dim)
-    const float *rms_ffn_weight;        // (layer, dim)
-    const float *wq;                    // (layer, dim, n_heads * head_size)
-    const float *wk;                    // (layer, dim, n_kv_heads * head_size)
-    const float *wv;                    // (layer, dim, n_kv_heads * head_size)
-    const float *wo;                    // (layer, n_heads * head_size, dim)
-    const float *w1;                    // (layer, hidden_dim, dim)
-    const float *w2;                    // (layer, dim, hidden_dim)
-    const float *w3;                    // (layer, hidden_dim, dim)
-    const float *rms_final_weight;      // (dim,)
-    const float *wcls;
+    const float *f;
+    const int8_t *q;
+    const float *s;
+} Matrix;
+
+typedef struct {
+    Matrix token_embedding_table;  // (vocab_size, dim)
+    const float *rms_att_weight;   // (layer, dim)
+    const float *rms_ffn_weight;   // (layer, dim)
+    Matrix wq;                     // (layer, dim, n_heads * head_size)
+    Matrix wk;                     // (layer, dim, n_kv_heads * head_size)
+    Matrix wv;                     // (layer, dim, n_kv_heads * head_size)
+    Matrix wo;                     // (layer, n_heads * head_size, dim)
+    Matrix w1;                     // (layer, hidden_dim, dim)
+    Matrix w2;                     // (layer, dim, hidden_dim)
+    Matrix w3;                     // (layer, hidden_dim, dim)
+    const float *rms_final_weight; // (dim,)
+    Matrix wcls;
 } TransformerWeights;
 
 typedef struct {
@@ -55,9 +67,9 @@ typedef struct {
     unsigned char byte_pieces[512];
 } Tokenizer;
 
-// checkpoint points to a llama2.c .bin image (Config header + fp32 weights),
-// typically memory-mapped from flash. Returns 0 on success.
-int build_transformer(Transformer *t, const void *checkpoint, int max_seq_len);
+// checkpoint points to a checkpoint in the given format, typically
+// memory-mapped from flash. Returns 0 on success.
+int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len);
 void free_transformer(Transformer *t);
 float *forward(Transformer *t, int token, int pos);
 

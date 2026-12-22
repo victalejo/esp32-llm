@@ -1,7 +1,8 @@
 // Inference for Llama-2 style transformers on the ESP32.
 // Ported from llama2.c by Andrej Karpathy (MIT, see LICENSE.llama2c).
 // Differences from run.c: weights are read in place from a flash mapping,
-// the KV cache is capped to max_seq_len, and there is no file I/O or exit().
+// int8 weights with per-row scales are supported, the KV cache is capped to
+// max_seq_len, and there is no file I/O or exit().
 
 #include "llama2.h"
 
@@ -51,47 +52,95 @@ static int malloc_run_state(RunState *s, const Config *p)
     return 0;
 }
 
-static void memory_map_weights(TransformerWeights *w, const Config *p, const float *ptr, int shared_weights)
+static Matrix f32_matrix(const float **ptr, size_t rows, size_t cols)
+{
+    Matrix m = {.f = *ptr};
+    *ptr += rows * cols;
+    return m;
+}
+
+static void map_f32_weights(TransformerWeights *w, const Config *p, const float *ptr, int shared_weights)
 {
     int head_size = p->dim / p->n_heads;
     size_t n_layers = p->n_layers;
-    w->token_embedding_table = ptr;
-    ptr += (size_t)p->vocab_size * p->dim;
+    size_t kv_dim = (size_t)p->n_kv_heads * head_size;
+    w->token_embedding_table = f32_matrix(&ptr, p->vocab_size, p->dim);
     w->rms_att_weight = ptr;
     ptr += n_layers * p->dim;
-    w->wq = ptr;
-    ptr += n_layers * p->dim * (p->n_heads * head_size);
-    w->wk = ptr;
-    ptr += n_layers * p->dim * (p->n_kv_heads * head_size);
-    w->wv = ptr;
-    ptr += n_layers * p->dim * (p->n_kv_heads * head_size);
-    w->wo = ptr;
-    ptr += n_layers * (p->n_heads * head_size) * p->dim;
+    w->wq = f32_matrix(&ptr, n_layers * p->dim, p->dim);
+    w->wk = f32_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wv = f32_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wo = f32_matrix(&ptr, n_layers * p->dim, p->dim);
     w->rms_ffn_weight = ptr;
     ptr += n_layers * p->dim;
-    w->w1 = ptr;
-    ptr += n_layers * p->dim * p->hidden_dim;
-    w->w2 = ptr;
-    ptr += n_layers * p->hidden_dim * p->dim;
-    w->w3 = ptr;
-    ptr += n_layers * p->dim * p->hidden_dim;
+    w->w1 = f32_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
+    w->w2 = f32_matrix(&ptr, n_layers * p->dim, p->hidden_dim);
+    w->w3 = f32_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
     w->rms_final_weight = ptr;
     ptr += p->dim;
     ptr += p->seq_len * head_size / 2; // skip legacy freq_cis_real
     ptr += p->seq_len * head_size / 2; // skip legacy freq_cis_imag
-    w->wcls = shared_weights ? w->token_embedding_table : ptr;
+    w->wcls = shared_weights ? w->token_embedding_table : (Matrix){.f = ptr};
 }
 
-int build_transformer(Transformer *t, const void *checkpoint, int max_seq_len)
+static const uint8_t *align4(const uint8_t *p)
+{
+    return (const uint8_t *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
+}
+
+// layout written by tools/pack_model.py: rows fp32 scales, then rows*cols int8
+static Matrix q8_matrix(const uint8_t **ptr, size_t rows, size_t cols)
+{
+    Matrix m = {.s = (const float *)*ptr};
+    *ptr += rows * sizeof(float);
+    m.q = (const int8_t *)*ptr;
+    *ptr = align4(*ptr + rows * cols);
+    return m;
+}
+
+static const float *f32_vector(const uint8_t **ptr, size_t n)
+{
+    const float *v = (const float *)*ptr;
+    *ptr += n * sizeof(float);
+    return v;
+}
+
+static void map_q8_weights(TransformerWeights *w, const Config *p, const uint8_t *ptr, int shared_weights)
+{
+    size_t n_layers = p->n_layers;
+    size_t kv_dim = (size_t)p->dim * p->n_kv_heads / p->n_heads;
+    w->token_embedding_table = q8_matrix(&ptr, p->vocab_size, p->dim);
+    w->rms_att_weight = f32_vector(&ptr, n_layers * p->dim);
+    w->wq = q8_matrix(&ptr, n_layers * p->dim, p->dim);
+    w->wk = q8_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wv = q8_matrix(&ptr, n_layers * kv_dim, p->dim);
+    w->wo = q8_matrix(&ptr, n_layers * p->dim, p->dim);
+    w->rms_ffn_weight = f32_vector(&ptr, n_layers * p->dim);
+    w->w1 = q8_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
+    w->w2 = q8_matrix(&ptr, n_layers * p->dim, p->hidden_dim);
+    w->w3 = q8_matrix(&ptr, n_layers * p->hidden_dim, p->dim);
+    w->rms_final_weight = f32_vector(&ptr, p->dim);
+    w->wcls = shared_weights ? w->token_embedding_table : q8_matrix(&ptr, p->vocab_size, p->dim);
+}
+
+int build_transformer(Transformer *t, const void *checkpoint, CheckpointFormat format, int max_seq_len)
 {
     memcpy(&t->config, checkpoint, sizeof(Config));
-    // a negative vocab size is the legacy signal for unshared classifier weights
-    int shared_weights = t->config.vocab_size > 0 ? 1 : 0;
-    t->config.vocab_size = abs(t->config.vocab_size);
-    const float *weights = (const float *)checkpoint + sizeof(Config) / sizeof(float);
-    // map weights with the checkpoint's seq_len (it determines the layout),
-    // then cap seq_len so the KV cache fits in RAM
-    memory_map_weights(&t->weights, &t->config, weights, shared_weights);
+    if (format == CHECKPOINT_F32) {
+        // a negative vocab size is the legacy signal for unshared classifier weights
+        int shared_weights = t->config.vocab_size > 0 ? 1 : 0;
+        t->config.vocab_size = abs(t->config.vocab_size);
+        const float *weights = (const float *)checkpoint + sizeof(Config) / sizeof(float);
+        // the checkpoint's seq_len determines the layout, so map before capping it
+        map_f32_weights(&t->weights, &t->config, weights, shared_weights);
+    } else if (format == CHECKPOINT_Q8) {
+        int32_t shared_weights;
+        memcpy(&shared_weights, (const uint8_t *)checkpoint + sizeof(Config), sizeof(shared_weights));
+        map_q8_weights(&t->weights, &t->config,
+                       (const uint8_t *)checkpoint + sizeof(Config) + sizeof(shared_weights), shared_weights);
+    } else {
+        return -1;
+    }
     if (max_seq_len > 0 && t->config.seq_len > max_seq_len) {
         t->config.seq_len = max_seq_len;
     }
@@ -135,12 +184,35 @@ static void softmax(float *x, int size)
     }
 }
 
-// W (d,n) @ x (n,) -> xout (d,)
-static void matmul(float *xout, const float *x, const float *w, int n, int d)
+// rows [row, ...) of a matrix stack with cols columns
+static Matrix matrix_rows(Matrix m, size_t row, size_t cols)
 {
+    if (m.q) {
+        m.q += row * cols;
+        m.s += row;
+    } else {
+        m.f += row * cols;
+    }
+    return m;
+}
+
+// W (d,n) @ x (n,) -> xout (d,)
+static void matmul(float *xout, const float *x, Matrix w, int n, int d)
+{
+    if (w.q) {
+        for (int i = 0; i < d; i++) {
+            const int8_t *row = w.q + (size_t)i * n;
+            float val = 0.0f;
+            for (int j = 0; j < n; j++) {
+                val += row[j] * x[j];
+            }
+            xout[i] = val * w.s[i];
+        }
+        return;
+    }
     for (int i = 0; i < d; i++) {
+        const float *row = w.f + (size_t)i * n;
         float val = 0.0f;
-        const float *row = w + (size_t)i * n;
         for (int j = 0; j < n; j++) {
             val += row[j] * x[j];
         }
@@ -160,7 +232,14 @@ float *forward(Transformer *transformer, int token, int pos)
     int hidden_dim = p->hidden_dim;
     int head_size = dim / p->n_heads;
 
-    memcpy(x, w->token_embedding_table + (size_t)token * dim, dim * sizeof(*x));
+    Matrix emb = matrix_rows(w->token_embedding_table, token, dim);
+    if (emb.q) {
+        for (int i = 0; i < dim; i++) {
+            x[i] = emb.q[i] * emb.s[0];
+        }
+    } else {
+        memcpy(x, emb.f, dim * sizeof(*x));
+    }
 
     for (int l = 0; l < p->n_layers; l++) {
         rmsnorm(s->xb, x, w->rms_att_weight + l * dim, dim);
@@ -169,9 +248,9 @@ float *forward(Transformer *transformer, int token, int pos)
         s->k = s->key_cache + loff + pos * kv_dim;
         s->v = s->value_cache + loff + pos * kv_dim;
 
-        matmul(s->q, s->xb, w->wq + (size_t)l * dim * dim, dim, dim);
-        matmul(s->k, s->xb, w->wk + (size_t)l * dim * kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + (size_t)l * dim * kv_dim, dim, kv_dim);
+        matmul(s->q, s->xb, matrix_rows(w->wq, (size_t)l * dim, dim), dim, dim);
+        matmul(s->k, s->xb, matrix_rows(w->wk, (size_t)l * kv_dim, dim), dim, kv_dim);
+        matmul(s->v, s->xb, matrix_rows(w->wv, (size_t)l * kv_dim, dim), dim, kv_dim);
 
         // RoPE: rotate q and k in each head
         for (int i = 0; i < dim; i += 2) {
@@ -214,7 +293,7 @@ float *forward(Transformer *transformer, int token, int pos)
             }
         }
 
-        matmul(s->xb2, s->xb, w->wo + (size_t)l * dim * dim, dim, dim);
+        matmul(s->xb2, s->xb, matrix_rows(w->wo, (size_t)l * dim, dim), dim, dim);
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb2[i];
         }
@@ -222,15 +301,15 @@ float *forward(Transformer *transformer, int token, int pos)
         rmsnorm(s->xb, x, w->rms_ffn_weight + l * dim, dim);
 
         // FFN: w2(silu(w1(x)) * w3(x))
-        matmul(s->hb, s->xb, w->w1 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
-        matmul(s->hb2, s->xb, w->w3 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
+        matmul(s->hb, s->xb, matrix_rows(w->w1, (size_t)l * hidden_dim, dim), dim, hidden_dim);
+        matmul(s->hb2, s->xb, matrix_rows(w->w3, (size_t)l * hidden_dim, dim), dim, hidden_dim);
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
             val *= (1.0f / (1.0f + expf(-val)));
             val *= s->hb2[i];
             s->hb[i] = val;
         }
-        matmul(s->xb, s->hb, w->w2 + (size_t)l * dim * hidden_dim, hidden_dim, dim);
+        matmul(s->xb, s->hb, matrix_rows(w->w2, (size_t)l * dim, hidden_dim), hidden_dim, dim);
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
         }

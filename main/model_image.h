@@ -15,7 +15,8 @@ typedef struct {
     uint32_t checkpoint_size;
     uint32_t tokenizer_offset;  // llama2.c tokenizer (.bin)
     uint32_t tokenizer_size;
-    uint32_t reserved[9];
+    uint32_t checkpoint_format; // CheckpointFormat in llama2.h; 0 = llama2.c fp32
+    uint32_t reserved[8];
 } model_image_header_t; // 64 bytes
 
 _Static_assert(sizeof(model_image_header_t) == 64, "header must be 64 bytes");

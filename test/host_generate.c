@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     }
     Transformer t;
     Tokenizer tok;
-    if (build_transformer(&t, image + h->checkpoint_offset, atoi(argv[4])) != 0
+    if (build_transformer(&t, image + h->checkpoint_offset, h->checkpoint_format, atoi(argv[4])) != 0
         || build_tokenizer(&tok, image + h->tokenizer_offset, t.config.vocab_size) != 0) {
         fprintf(stderr, "out of memory\n");
         return 1;

@@ -80,7 +80,7 @@ void app_main(void)
     size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     static Transformer transformer;
     static Tokenizer tokenizer;
-    if (build_transformer(&transformer, image + header->checkpoint_offset, MAX_SEQ_LEN) != 0) {
+    if (build_transformer(&transformer, image + header->checkpoint_offset, header->checkpoint_format, MAX_SEQ_LEN) != 0) {
         ESP_LOGE(TAG, "out of memory for run state");
         return;
     }
