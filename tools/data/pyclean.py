@@ -57,10 +57,16 @@ class _Strip(ast.NodeTransformer):
         return super().generic_visit(node)
 
 
+def _parse(source):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)  # e.g. "\d" in a plain string
+        return ast.parse(source)
+
+
 def _test_ok(test, name):
     try:
-        tree = ast.parse(test)
-    except SyntaxError:
+        tree = _parse(test)
+    except (SyntaxError, ValueError):
         return False
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assert):
         return False
@@ -71,9 +77,7 @@ def _test_ok(test, name):
 def normalize(code, tests):
     """Return (code, tests, function name), or None if the solution does not fit."""
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)  # e.g. "\d" in a plain string
-            tree = ast.parse(code)
+        tree = _parse(code)
     except (SyntaxError, ValueError):
         return None
     funcs = []

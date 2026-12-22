@@ -11,4 +11,4 @@ mkdir -p "$here/build"
 "${CC:-/usr/bin/clang}" -std=gnu99 -O2 -DNDEBUG -DMICROPY_GCREGS_SETJMP=1 -Wall -Werror "$@" \
     -I"$comp" -I"$comp/include" -I"$comp/micropython_embed" \
     "$comp"/micropython_embed/py/*.c "$comp/micropython_embed/shared/runtime/gchelper_generic.c" \
-    "$comp/pyrun_core.c" "$here/pycheck.c" -o "$here/build/pycheck"
+    "$comp/pyrun_core.c" "$here/pycheck.c" -o "$here/build/pycheck" -lm  # libm: separate on Linux
