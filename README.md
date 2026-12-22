@@ -10,6 +10,17 @@ Un modelo de lenguaje pequeño ejecutándose completamente dentro de un ESP32 cl
 3. Entrenar un modelo propio en español, del tamaño máximo que quepa en flash.
 4. Interfaz web servida por la propia placa.
 
+## Modelo
+
+[`victalejocj/esp32-llm-es`](https://huggingface.co/victalejocj/esp32-llm-es): 2,5M de parámetros, entrenado con
+TinyStories en español. En la placa genera 9,0 tokens/s con el prompt «Había una vez».
+
+```sh
+curl -LO https://huggingface.co/victalejocj/esp32-llm-es/resolve/main/model.bin
+curl -LO https://huggingface.co/victalejocj/esp32-llm-es/resolve/main/tok.bin
+tools/flash_model.sh model.bin tok.bin
+```
+
 ## Estructura
 
 - `main/`: firmware (ESP-IDF).

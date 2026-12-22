@@ -19,7 +19,7 @@ static const char *TAG = "llm";
 #define MAX_SEQ_LEN 256
 #define KV_INT8 1
 #define GEN_STEPS 120
-#define PROMPT "Once upon a time"
+#define PROMPT "Había una vez"
 
 static const void *map_model_image(const esp_partition_t *part, const model_image_header_t **out_header)
 {
