@@ -259,6 +259,56 @@ static void rmsnorm(float *o, const float *x, const float *weight, int size)
     }
 }
 
+#ifdef LLM_EXACT_MATH
+// llama2.c's arithmetic (libm expf, divisions), to check the port against run.c
+#define EXPF expf
+#define RECIP_MUL(x, d) ((x) / (d))
+#else
+// exp(x) = 2^n * 2^f with x * log2(e) = n + f, |f| <= 0.5; 2^f by its Taylor
+// series to degree 6 (relative error ~1e-7). libm's expf is a slow call on the
+// ESP32 and this runs ~5700 times per token (softmax and SiLU).
+static inline __attribute__((always_inline)) float fast_expf(float x)
+{
+    if (x < -87.0f) {
+        return 0.0f;
+    }
+    if (x > 88.0f) {
+        x = 88.0f;
+    }
+    float t = x * 1.44269504f;
+    int32_t n = (int32_t)(t >= 0.0f ? t + 0.5f : t - 0.5f);
+    float f = t - (float)n;
+    float p = 1.0f + f * (0.693147181f + f * (0.240226507f + f * (0.0555041087f + f * (0.00961812911f
+            + f * (0.00133335581f + f * 0.000154035304f)))));
+    uint32_t bits;
+    memcpy(&bits, &p, sizeof(bits));
+    bits += (uint32_t)n << 23;
+    memcpy(&p, &bits, sizeof(p));
+    return p;
+}
+#define EXPF fast_expf
+// division is a library call on the ESP32: multiply by the reciprocal instead
+#define RECIP_MUL(x, d) ((x) * (1.0f / (d)))
+
+// sin and cos of x >= 0 without libm, whose last bits differ between newlib and
+// the host's libm (and test/run_host_test.sh wants identical bits): reduce by
+// pi/2 (split in two constants), then Taylor to degree 7 / 8 on [-pi/4, pi/4].
+static void fast_sincos(float x, float *sin_out, float *cos_out)
+{
+    int32_t q = (int32_t)(x * 0.636619772f + 0.5f); // nearest multiple of pi/2
+    float r = (x - (float)q * 1.5703125f) - (float)q * 4.83826794897e-4f;
+    float r2 = r * r;
+    float sr = r * (1.0f + r2 * (-1.66666667e-1f + r2 * (8.33333333e-3f + r2 * -1.98412698e-4f)));
+    float cr = 1.0f + r2 * (-0.5f + r2 * (4.16666667e-2f + r2 * (-1.38888889e-3f + r2 * 2.48015873e-5f)));
+    switch (q & 3) {
+    case 0: *sin_out = sr; *cos_out = cr; break;
+    case 1: *sin_out = cr; *cos_out = -sr; break;
+    case 2: *sin_out = -sr; *cos_out = -cr; break;
+    default: *sin_out = -cr; *cos_out = sr; break;
+    }
+}
+#endif
+
 static void softmax(float *x, int size)
 {
     float max_val = x[0];
@@ -269,12 +319,19 @@ static void softmax(float *x, int size)
     }
     float sum = 0.0f;
     for (int i = 0; i < size; i++) {
-        x[i] = expf(x[i] - max_val);
+        x[i] = EXPF(x[i] - max_val);
         sum += x[i];
     }
+#ifdef LLM_EXACT_MATH
     for (int i = 0; i < size; i++) {
         x[i] /= sum;
     }
+#else
+    float inv = 1.0f / sum;
+    for (int i = 0; i < size; i++) {
+        x[i] *= inv;
+    }
+#endif
 }
 
 // rows [row, ...) of a matrix stack with cols columns
@@ -506,6 +563,7 @@ static void attention_heads(void *ctx, int start, int end)
     int l = job->layer;
     int loff = l * p->seq_len * kv_dim;
     int pos = job->pos;
+    float sqrt_head_size = sqrtf(head_size); // once, not per position
     for (int h = start; h < end; h++) {
         const float *q = s->q + h * head_size;
         float *att = s->att + h * p->seq_len;
@@ -524,7 +582,7 @@ static void attention_heads(void *ctx, int start, int end)
                     score += q[i] * k[i];
                 }
             }
-            att[t] = score / sqrtf(head_size);
+            att[t] = RECIP_MUL(score, sqrt_head_size);
         }
         softmax(att, pos + 1);
 
@@ -578,10 +636,16 @@ float *forward(Transformer *transformer, int token, int pos)
     // the RoPE rotation depends only on pos and the position within the head,
     // so compute it once per token instead of once per layer and head
     for (int head_dim = 0; head_dim < head_size; head_dim += 2) {
+#ifdef LLM_EXACT_MATH
         float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
         float val = pos * freq;
         s->rope[head_dim] = cosf(val);
         s->rope[head_dim + 1] = sinf(val);
+#else
+        // 10000^(-head_dim / head_size) = exp(-ln(10000) * head_dim / head_size)
+        float freq = fast_expf(-9.21034037f * head_dim * (1.0f / head_size));
+        fast_sincos(pos * freq, &s->rope[head_dim + 1], &s->rope[head_dim]);
+#endif
     }
 
     for (int l = 0; l < p->n_layers; l++) {
@@ -636,7 +700,7 @@ float *forward(Transformer *transformer, int token, int pos)
         matmul(s, s->hb2, s->xb, matrix_rows(w->w3, (size_t)l * hidden_dim, dim), dim, hidden_dim);
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
-            val *= (1.0f / (1.0f + expf(-val)));
+            val *= (1.0f / (1.0f + EXPF(-val)));
             val *= s->hb2[i];
             s->hb[i] = val;
         }
