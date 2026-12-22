@@ -7,7 +7,7 @@
 Meant to run on a remote GPU (Hugging Face Jobs), not on the Mac.
 
   bench   time data prep and training for each config, check the export
-  train   (not implemented yet)
+  train   prepare the data, train one config and export it (resumable)
 
 The model and the export follow llama2.c (model.py, export.py legacy format,
 tokenizer.py), so the firmware and tools/pack_model.py read the result as is.
@@ -404,6 +404,144 @@ def cmd_bench(args):
                 f"+ prep {prep / 3600:.2f} h")
 
 
+# ----------------------------------------------------------------------------
+# Full training
+
+def prepare_data(data_dir, tok_stories):
+    """Train the tokenizer and tokenize every split once; later runs reuse the files."""
+    os.makedirs(data_dir, exist_ok=True)
+    prefix = os.path.join(data_dir, "tok")
+    train_bin, val_bin = os.path.join(data_dir, "train.bin"), os.path.join(data_dir, "val.bin")
+    if os.path.exists(train_bin) and os.path.exists(val_bin) and os.path.exists(prefix + ".model"):
+        log("data already prepared in", data_dir)
+        return spm.SentencePieceProcessor(model_file=prefix + ".model")
+
+    first = load_stories(TRAIN_SHARDS[0])
+    t0 = time.time()
+    sp = train_tokenizer(first[:tok_stories], prefix, VOCAB_SIZE)
+    export_tokenizer(sp, os.path.join(data_dir, "tok.bin"))
+    log(f"tokenizer trained on {tok_stories} stories in {time.time() - t0:.0f}s")
+
+    tmp = train_bin + ".tmp"
+    n_tokens = 0
+    with open(tmp, "wb") as f:
+        for i, shard in enumerate(TRAIN_SHARDS):
+            stories = first if i == 0 else load_stories(shard)
+            ids = tokenize(sp, stories)
+            ids.tofile(f)
+            n_tokens += len(ids)
+            log(f"train shard {i + 1}/{len(TRAIN_SHARDS)}: {len(stories)} stories, {n_tokens / 1e6:.0f}M tokens so far")
+    os.replace(tmp, train_bin)
+    tokenize(sp, load_stories(VALID_SHARD)).tofile(val_bin)
+    log(f"data ready: {n_tokens / 1e6:.0f}M train tokens")
+    return sp
+
+
+@torch.no_grad()
+def generate(model, sp, prompt, max_new, temperature, device):
+    model.eval()
+    tokens = [1] + sp.encode(prompt)
+    for _ in range(max_new):
+        x = torch.tensor([tokens[-model.max_seq_len:]], device=device)
+        logits = model(x)[0, -1].float()
+        if temperature == 0:
+            nxt = int(torch.argmax(logits))
+        else:
+            nxt = int(torch.multinomial(torch.softmax(logits / temperature, -1), 1))
+        if nxt == 1:
+            break
+        tokens.append(nxt)
+    model.train()
+    return sp.decode(tokens[1:])
+
+
+@torch.no_grad()
+def eval_loss(model, data, batches, batch_size, device, dtype):
+    model.eval()
+    total = 0.0
+    for _ in range(batches):
+        x, y = get_batch(data, batch_size, SEQ_LEN, device)
+        with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
+            _, loss = model(x, y)
+        total += loss.item()
+    model.train()
+    return total / batches
+
+
+def lr_at(step, max_steps, lr, warmup, min_ratio=0.1):
+    if step < warmup:
+        return lr * (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, max_steps - warmup))
+    return lr * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
+
+
+def cmd_train(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    log("device:", torch.cuda.get_device_name() if device == "cuda" else f"cpu x{os.cpu_count()}")
+    sp = prepare_data(args.data, args.tok_stories)
+    train = np.memmap(os.path.join(args.data, "train.bin"), dtype=np.uint16, mode="r")
+    val = np.memmap(os.path.join(args.data, "val.bin"), dtype=np.uint16, mode="r")
+
+    c = CONFIGS[args.config]
+    tokens_per_step = args.batch_size * SEQ_LEN
+    max_steps = int(len(train) * args.epochs / tokens_per_step)
+    os.makedirs(args.out, exist_ok=True)
+    ckpt_path = os.path.join(args.out, "ckpt.pt")
+
+    torch.manual_seed(0)
+    np.random.seed(0)
+    model = Transformer(c, VOCAB_SIZE, SEQ_LEN).to(device)
+    opt = make_optimizer(model, args.lr)
+    dtype = autocast_dtype()
+    scaler = torch.amp.GradScaler(enabled=dtype == torch.float16)
+    step, best_val = 0, float("inf")
+    if os.path.exists(ckpt_path):
+        ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        scaler.load_state_dict(ck["scaler"])
+        step, best_val = ck["step"], ck["best_val"]
+        np.random.seed(step)
+        log(f"resumed from step {step}")
+    log(f"{args.config}: {model.n_params() / 1e6:.2f}M params, {max_steps} steps of {tokens_per_step} tokens "
+        f"({args.epochs} epoch over {len(train) / 1e6:.0f}M tokens)")
+
+    t0, t_last = time.time(), time.time()
+    while step < max_steps:
+        lr = lr_at(step, max_steps, args.lr, args.warmup)
+        for g in opt.param_groups:
+            g["lr"] = lr
+        x, y = get_batch(train, args.batch_size, SEQ_LEN, device)
+        with torch.autocast(device, dtype=dtype, enabled=dtype is not None):
+            _, loss = model(x, y)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+        step += 1
+
+        if step % 100 == 0:
+            dt = time.time() - t_last
+            t_last = time.time()
+            eta = (max_steps - step) * dt / 100 / 3600
+            log(f"step {step}/{max_steps} loss {loss.item():.3f} lr {lr:.2e} "
+                f"{100 * tokens_per_step / dt / 1e3:.0f}K tok/s eta {eta:.2f} h")
+        if step % args.eval_every == 0 or step == max_steps:
+            vl = eval_loss(model, val, 50, args.batch_size, device, dtype)
+            best_val = min(best_val, vl)
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(),
+                        "step": step, "best_val": best_val, "config": c}, ckpt_path + ".tmp")
+            os.replace(ckpt_path + ".tmp", ckpt_path)
+            export_llama2c(model, os.path.join(args.out, "model.bin"))
+            log(f"eval step {step}: val loss {vl:.3f} (best {best_val:.3f}), checkpoint + export saved")
+            log("sample (greedy):", generate(model, sp, "Había una vez", 120, 0.0, device).replace("\n", " "))
+            log("sample (t=0.8):", generate(model, sp, "Había una vez", 120, 0.8, device).replace("\n", " "))
+
+    log(f"done in {(time.time() - t0) / 3600:.2f} h; outputs in {args.out}: model.bin, ckpt.pt; tokenizer in {args.data}/tok.bin")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -413,9 +551,21 @@ def main():
     b.add_argument("--batch-size", type=int, default=64)
     b.add_argument("--warmup-steps", type=int, default=20)
     b.add_argument("--steps", type=int, default=200)
+    t = sub.add_parser("train")
+    t.add_argument("--config", choices=sorted(CONFIGS), default="large")
+    t.add_argument("--data", default="/content/data")
+    t.add_argument("--out", default="/content/out")
+    t.add_argument("--epochs", type=float, default=1.0)
+    t.add_argument("--batch-size", type=int, default=64)
+    t.add_argument("--lr", type=float, default=1e-3)
+    t.add_argument("--warmup", type=int, default=1000)
+    t.add_argument("--eval-every", type=int, default=1000)
+    t.add_argument("--tok-stories", type=int, default=200_000)
     args = ap.parse_args()
     if args.cmd == "bench":
         cmd_bench(args)
+    else:
+        cmd_train(args)
 
 
 if __name__ == "__main__":
