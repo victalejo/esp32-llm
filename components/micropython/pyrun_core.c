@@ -44,13 +44,31 @@ static void msg_strn(void *env, const char *str, size_t len)
 // ~15 levels. Walked without recursion.
 #define MAX_PARSE_DEPTH 48
 
+// The rule numbers, as py/parse.c and py/compile.c build them. A node of rule
+// const_object holds a Python object (a float, a big int) where the others
+// hold child nodes: it is a leaf, and reading the object as children crashes
+// where its bytes happen to look like a large child count (x86-64 Linux).
+enum {
+#define DEF_RULE(rule, comp, kind, ...) PYRUN_RULE_##rule,
+#define DEF_RULE_NC(rule, kind, ...)
+#include "py/grammar.h"
+#undef DEF_RULE
+#undef DEF_RULE_NC
+    PYRUN_RULE_const_object,
+};
+
+static bool is_branch(mp_parse_node_t pn)
+{
+    return MP_PARSE_NODE_IS_STRUCT(pn) && !MP_PARSE_NODE_IS_STRUCT_KIND(pn, PYRUN_RULE_const_object);
+}
+
 static bool parse_tree_too_deep(mp_parse_node_t root)
 {
     struct {
         const mp_parse_node_struct_t *pns;
         size_t next;
     } stack[MAX_PARSE_DEPTH];
-    if (!MP_PARSE_NODE_IS_STRUCT(root)) {
+    if (!is_branch(root)) {
         return false;
     }
     stack[0].pns = (const mp_parse_node_struct_t *)root;
@@ -63,7 +81,7 @@ static bool parse_tree_too_deep(mp_parse_node_t root)
             continue;
         }
         mp_parse_node_t child = pns->nodes[stack[depth - 1].next++];
-        if (MP_PARSE_NODE_IS_STRUCT(child)) {
+        if (is_branch(child)) {
             if (depth == MAX_PARSE_DEPTH) {
                 return true;
             }

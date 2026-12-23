@@ -23,6 +23,10 @@ static const struct {
     {PYRUN_PASS, "assert len('canción') == 7\nassert 2 ** 100 == 1267650600228229401496703205376\n"
                  "assert 0.1 + 0.2 == 0.30000000000000004\nassert f'{7:03d}' == '007'\n"
                  "assert sorted({'b': 1, 'a': 2}) == ['a', 'b']\nassert 'a,b'.split(',') == ['a', 'b']\n"},
+    // strings over 10 characters and floats are parse nodes that hold an
+    // object, not children: the nesting check must not walk into them
+    {PYRUN_PASS, "assert ' '.join(reversed('una frase larga'.split())) == 'larga frase una'\n"
+                 "assert 1.5 * 2 == 3.0\n"},
     // The compiler recurses per level of nesting and never checks the stack:
     // pyrun refuses code nested deeper than its limit before compiling it.
     {PYRUN_PASS, "x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n"},
