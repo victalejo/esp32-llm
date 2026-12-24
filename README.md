@@ -60,7 +60,7 @@ acepta `POST /check` con un programa (hasta 4 KB) y responde una línea: resulta
 `error`, `steps`, `timeout`, `nomem`), pasos, heap, microsegundos y mensaje.
 
 Para filtrar datos de entrenamiento, `tools/pycheck` compila el mismo intérprete en el Mac (unas 1000
-verificaciones/s) con límites un poco más holgados que los de la placa, medidos con los mismos programas
+verificaciones/s; en Linux, con `CC=gcc`) con límites un poco más holgados que los de la placa, medidos con los mismos programas
 en ambos lados: lo que rechaza, la placa también lo rechazaría. La pasada final se hace en la placa
 (unas 45/s):
 
@@ -71,6 +71,53 @@ tools/pycheck/pycheck.py < tareas.jsonl > en_mac.jsonl
 tools/pycheck/pycheck.py --board http://esp32-llm.local < aprobadas.jsonl > en_placa.jsonl
 ```
 
+## Datos para el modelo de código
+
+El siguiente modelo reemplaza al de cuentos y escribe funciones de Python. Recibe en español qué función se
+quiere junto con la línea `def nombre(params):` y escribe el cuerpo. La placa lo prueba con `assert` ocultos
+y vuelve a muestrear si falla. Los datos salen solo de fuentes con licencia permisiva y se preparan con
+herramientas gratuitas (`tools/data/`):
+
+- `gen_tasks.py`: problemas propios en español (listas, textos, números, diccionarios, matrices), cada uno
+  con varias redacciones y soluciones. Los `assert` salen de ejecutar la solución. Se agota en unos 128 000
+  problemas con ~14 000 cuerpos distintos: es la base en español, no el grueso.
+- `fetch_sources.py`: todo MBPP. De AceCode-87K y OpenCodeInstruct, lo que `pyclean.py` reduce a una sola
+  función sin imports, con al menos dos tests: quedan 32 194 de 87 149 y 602 965 de 5 millones. De AceCode
+  solo se toman soluciones de modelos Apache-2.0 (Qwen2.5-Coder, Mistral-7B-Instruct-v0.3).
+- `build_corpus.py programs` reescribe el código en un solo estilo (sin docstrings, anotaciones ni
+  comentarios) y arma el programa a verificar. `tools/pycheck` se queda con lo que corre en MicroPython:
+  el 90 %. El resto usa métodos que MicroPython no tiene (`str.isalnum`, slicing con paso), recursión más
+  honda que la de la placa o asserts que fallan.
+- `translate.py` traduce los enunciados con `opus-mt-tc-big-en-es` (beam 4) en una GPU de Colab. Protege lo
+  que va entre comillas y comillas invertidas, y deja sin traducir los enunciados que el verificador rechazó.
+- `build_corpus.py build` deduplica y saca del entrenamiento lo que se parece a MBPP test (10 palabras
+  seguidas o un `assert` en común). Después separa train, validation y test.
+
+| Split | Generador | MBPP | AceCode | OpenCodeInstruct | Total |
+|---|---:|---:|---:|---:|---:|
+| train | 125 768 | 226 | 29 555 | 482 292 | 637 841 |
+| validation | 1 445 | 55 | 290 | 4 735 | 6 525 |
+| test | 1 369 | 421 | | | 1 790 |
+
+Train suma unos 390 millones de caracteres: el 88 % es de OpenCodeInstruct y el 7 %, del generador. test es
+MBPP test (los 421 problemas que MicroPython corre) más redacciones del generador que no aparecen en train.
+El corpus está en Hugging Face como dataset privado (`victalejocj/esp32-llm-code-es`).
+
+```sh
+tools/data/gen_tasks.py -n 200000 -o gen.jsonl
+uv run tools/data/fetch_sources.py mbpp -o mbpp.jsonl     # y acecode / oci, mejor en Colab
+tools/data/build_corpus.py programs gen.jsonl mbpp.jsonl acecode.jsonl oci.jsonl > progs.jsonl
+tools/pycheck/pycheck.py < progs.jsonl > checked.jsonl
+uv run tools/data/translate.py checked.jsonl -o translated.jsonl   # en GPU
+tools/data/build_corpus.py build translated.jsonl -o corpus/
+```
+
+Atribuciones: [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) (Google Research,
+CC-BY-4.0), [OpenCodeInstruct](https://huggingface.co/datasets/nvidia/OpenCodeInstruct) (NVIDIA, CC-BY-4.0)
+y [AceCode-87K](https://huggingface.co/datasets/TIGER-Lab/AceCode-87K) (TIGER-Lab, MIT). Los enunciados se
+recortaron y se tradujeron con [opus-mt-tc-big-en-es](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-es)
+(Helsinki-NLP, CC-BY-4.0), y el código se reescribió.
+
 ## Estructura
 
 - `main/`: firmware (ESP-IDF).
@@ -79,3 +126,4 @@ tools/pycheck/pycheck.py --board http://esp32-llm.local < aprobadas.jsonl > en_p
 - `partitions.csv`: app de 1,25 MB y una partición `model` de ~2,7 MB para los pesos, en `0x150000`.
   Las versiones hasta `cd9286d` la tenían en `0x110000`: al actualizar, vuelve a grabar el modelo.
 - `tools/`: scripts del lado del Mac (exportación, cuantización, verificación).
+- `tools/data/`: preparación de los datos del modelo de código.
