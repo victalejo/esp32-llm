@@ -120,7 +120,9 @@ def build(paths, out_dir):
                                     or {re.sub(r"\s+", "", t) for t in r["tests"]} & test_asserts):
                 counts["dropped: overlaps MBPP test"] += 1
                 continue
-            if "signature" in r:
+            # an MBPP test problem kept as it was: programs() put the called def line in
+            # "signature" (the generator's "signature" is its variant key, not a def line)
+            if r["source"] == "mbpp" and "signature" in r:
                 signature, body = r["signature"], ""
             else:
                 signature, body = r["code"].split("\n", 1)
