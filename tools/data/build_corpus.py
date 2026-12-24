@@ -16,7 +16,9 @@ when their reference solution is not one plain function (helpers, imports):
 the model gets only the statement, the signature and the tests, so all they
 need is a reference that MicroPython runs. `build` keeps the rows that
 passed and have a Spanish statement (prompt_es; the generator writes its
-own), drops repeated (statement, signature) pairs and any training row that
+own), drops repeated (statement, signature) pairs (for the generator, whose
+wordings each come with several solutions, repeated (statement, signature,
+body)) and any training row that
 shares a 10-word run or an assert with an MBPP test problem, and writes
 train/validation/test JSONL with prompt (Spanish), signature (the def line
 the user is given), body (what the model writes; empty for an MBPP test
@@ -123,6 +125,8 @@ def build(paths, out_dir):
             else:
                 signature, body = r["code"].split("\n", 1)
             key = (" ".join(words(r["prompt_es"])), signature)
+            if r["source"] == "gen":  # several solutions per wording are the generator's point
+                key += (body,)
             if key in seen:
                 counts["dropped: repeated statement and signature"] += 1
                 continue
